@@ -14,7 +14,7 @@
 #
 # LAB-SPECIFIC VALUES -- change all of these for another site:
 #   networks / storagePool      the bridge and libvirt pool on your hypervisor
-#   baseImage.name              a cloud image present in that pool
+#   baseImage.name              the pre-baked node image, present in that pool
 #
 # THE ENDPOINT IS STATED ONCE, on the HydraCluster. kube-vip is not told it
 # here: each control-plane node reads it at boot from the kubeadm config CABPK
@@ -85,7 +85,7 @@ spec:
     port: 6443
   storagePool: k8s-workers
   baseImage:
-    name: ubuntu-24.04-server-cloudimg-amd64.img
+    name: hydra-node-ubuntu-24.04-k8s-v1.35.3-1-amd64.qcow2
   networks:
     - name: br0
 ---
@@ -321,19 +321,11 @@ spec:
       - modprobe overlay
       - modprobe br_netfilter
       - sysctl --system
-      - DEBIAN_FRONTEND=noninteractive apt-get update
-      - DEBIAN_FRONTEND=noninteractive apt-get install -y containerd apt-transport-https ca-certificates curl gpg qemu-guest-agent
-      - systemctl enable --now qemu-guest-agent
-      - mkdir -p /etc/containerd
-      - containerd config default > /etc/containerd/config.toml
-      - sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
-      - systemctl restart containerd
-      - mkdir -p /etc/apt/keyrings
-      - curl -fsSL https://pkgs.k8s.io/core:/stable:/v1.35/deb/Release.key | gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
-      - echo "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.35/deb/ /" > /etc/apt/sources.list.d/kubernetes.list
-      - DEBIAN_FRONTEND=noninteractive apt-get update
-      - DEBIAN_FRONTEND=noninteractive apt-get install -y kubelet=1.35.3-* kubeadm=1.35.3-* kubectl=1.35.3-*
-      - apt-mark hold kubelet kubeadm kubectl
+      # bootstrap: prebaked (PET-77) -- the base image already carries containerd
+      # (systemd cgroups), kubelet/kubeadm/kubectl 1.35.3 (held) and
+      # qemu-guest-agent, so no package mirror is contacted at boot. Build it from
+      # Petatron/hydra images/node (release node-image/v1.35.3-1). A plain Ubuntu
+      # cloud image needs the apt steps those packages come from; see that README.
       # Enable, do not start: kubeadm starts kubelet itself during init/join. Without
       # this the unit stays disabled -- kubeadm never enables it -- and a node that
       # reboots, for a kernel update or a host restart, never rejoins (PET-56).
@@ -395,8 +387,13 @@ spec:
       cluster.x-k8s.io/cluster-name: hydra-wl0
       cluster.x-k8s.io/control-plane: ""
   checks:
-    # A new control plane gets a Node in about a minute; ten is a failed
-    # bootstrap, not a slow one.
+    # Ten minutes, against boot times measured on hardware from the pre-baked
+    # image (PET-77, 2026-12-08): a control-plane machine had its Node 83-172 s
+    # after it was created, the first of a new cluster 258 s including the CNI
+    # wait. More than twice the slowest, so no Node by then is a failed
+    # bootstrap. Booting a plain image and installing packages at boot ties
+    # this to the package mirror: an outage held nodes in apt past ten minutes
+    # and this check replaced them in a loop.
     nodeStartupTimeoutSeconds: 600
     # Five minutes absorbs a reboot or a network blip -- a quick reboot never
     # even goes NotReady -- and still replaces a dead machine promptly.

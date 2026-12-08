@@ -79,19 +79,11 @@ spec:
         - modprobe overlay
         - modprobe br_netfilter
         - sysctl --system
-        - DEBIAN_FRONTEND=noninteractive apt-get update
-        - DEBIAN_FRONTEND=noninteractive apt-get install -y containerd apt-transport-https ca-certificates curl gpg qemu-guest-agent
-        - systemctl enable --now qemu-guest-agent
-        - mkdir -p /etc/containerd
-        - containerd config default > /etc/containerd/config.toml
-        - sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
-        - systemctl restart containerd
-        - mkdir -p /etc/apt/keyrings
-        - curl -fsSL https://pkgs.k8s.io/core:/stable:/v1.35/deb/Release.key | gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
-        - echo "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.35/deb/ /" > /etc/apt/sources.list.d/kubernetes.list
-        - DEBIAN_FRONTEND=noninteractive apt-get update
-        - DEBIAN_FRONTEND=noninteractive apt-get install -y kubelet=1.35.3-* kubeadm=1.35.3-*
-        - apt-mark hold kubelet kubeadm
+        # bootstrap: prebaked (PET-77) -- the machine boots the HydraCluster's
+        # baseImage, which must be the pre-baked node image: containerd (systemd
+        # cgroups), kubelet/kubeadm/kubectl 1.35.3 (held) and qemu-guest-agent are
+        # already installed, so no package mirror is contacted at boot. Built from
+        # Petatron/hydra images/node (release node-image/v1.35.3-1).
         # Enable, do not start: kubeadm starts kubelet itself during init/join. Without
         # this the unit stays disabled -- kubeadm never enables it -- and a node that
         # reboots, for a kernel update or a host restart, never rejoins (PET-56).

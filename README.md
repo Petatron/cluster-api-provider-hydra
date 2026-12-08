@@ -57,7 +57,7 @@ spec:
     port: 6443
   storagePool: k8s-workers   # where machine disks are created, and where the base image lives
   baseImage:                 # inherited by machines that name no image
-    name: ubuntu-24.04-server-cloudimg-amd64.img
+    name: hydra-node-ubuntu-24.04-k8s-v1.35.3-1-amd64.qcow2
   networks:                  # inherited by machines that name no networks
     - name: br0
 status:
