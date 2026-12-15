@@ -37,7 +37,7 @@ HydraMachineTemplate  — the template a MachineDeployment stamps machines from
 
 | Thing | Version | Note |
 |---|---|---|
-| Go | **1.26**, toolchain **go1.26.11** | `go.mod` declares `go 1.26.0` plus `toolchain go1.26.11`; the `Dockerfile` and devcontainer pin `golang:1.26.11`. Bump all three together. |
+| Go | **1.26**, toolchain **go1.26.12** | `go.mod` declares `go 1.26.0` plus `toolchain go1.26.12`; the `Dockerfile` and devcontainer pin `golang:1.26.12`. Bump all three together. |
 | Cluster API | **v1.14.0** | Contract **v1beta2** |
 | controller-runtime | v0.24.1 | |
 | kubebuilder | v4.15.0 | Invoke via its full path if it is not on your `PATH` |
