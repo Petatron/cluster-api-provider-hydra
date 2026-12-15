@@ -1808,7 +1808,10 @@ func (p *Provider) DeleteByName(ctx context.Context, name, storagePool string) e
 // every machine on the host in Deleting over a pool that may have nothing to
 // do with Hydra). A list or lookup that fails outright still fails the call,
 // and so does a delete that fails with ANY code, those two included: the
-// lookup had found the leftover, so it is known to be there.
+// lookup had found the leftover, so it is known to be there. The skip holds
+// only until a pool has shown it holds one of the machine's volumes: once a
+// lookup there finds one, a later lookup it cannot answer keeps too, because
+// the other volume is as likely to be there.
 //
 // The other pools are swept even when the own pool keeps, so what can be
 // reclaimed now is, and the own pool's reason is what the call returns.
@@ -1847,15 +1850,21 @@ func (p *Provider) sweepLeftovers(ctx context.Context, name, ownPool string) err
 			}
 			continue
 		}
+		// found: this pool has already shown it holds one of the machine's
+		// volumes. It is then no longer "someone else's pool" -- it is where a
+		// leftover was -- and a later lookup it cannot answer keeps, the same
+		// as the own pool, rather than skipping a volume that may be there.
+		found := false
 		for _, volName := range vols {
-			err := p.reclaimFromPool(ctx, pool, volName)
+			hit, err := p.reclaimFromPool(ctx, pool, volName)
+			found = found || hit
 			if err == nil {
 				continue
 			}
 			if isContextErr(err) {
 				return err
 			}
-			if poolUnsearchable(err) {
+			if poolUnsearchable(err) && !found {
 				// Once per pool, at V(1): every deletion sweeps, so an Info line
 				// would repeat for each idle pool on the host forever.
 				logf.FromContext(ctx).V(1).Info("Skipping a storage pool the leftover sweep cannot search",
@@ -1893,7 +1902,7 @@ func (p *Provider) sweepOwnPool(ctx context.Context, ownPool string, vols []stri
 func (p *Provider) sweepOwnHandle(ctx context.Context, pool golibvirt.StoragePool, vols []string) error {
 	ownPool := pool.Name
 	for _, volName := range vols {
-		err := p.reclaimFromPool(ctx, pool, volName)
+		_, err := p.reclaimFromPool(ctx, pool, volName)
 		switch {
 		case err == nil:
 		case isContextErr(err):
@@ -2115,7 +2124,7 @@ func (p *Provider) deleteVolumeByPath(ctx context.Context, volPath string) error
 		return fmt.Errorf("libvirt: cannot rule out a storage pool holding the volume at %q: %w", volPath, err)
 	}
 	for _, pool := range owners {
-		if err := p.reclaimFromPool(ctx, pool, filepath.Base(volPath)); err != nil {
+		if _, err := p.reclaimFromPool(ctx, pool, filepath.Base(volPath)); err != nil {
 			if isContextErr(err) {
 				return err
 			}
@@ -2195,7 +2204,8 @@ var networkPoolTypes = map[string]bool{
 
 // reclaimFromPool deletes volName from pool, or proves it is not there. nil
 // means the volume is gone from that pool; an error means it may still be
-// there. The libvirt error is wrapped, so callers can tell a stopped pool
+// there. found reports that the lookup found the volume, whether or not the
+// delete then succeeded. The libvirt error is wrapped, so callers can tell a stopped pool
 // (isInvalidState) and a vanished one (isNoStoragePool) from other faults; a
 // context error comes back as it is.
 //
@@ -2221,22 +2231,22 @@ var networkPoolTypes = map[string]bool{
 // *unsearchablePoolError (see poolUnsearchable): the pool could not answer, and
 // a caller sweeping someone else's pool may skip it. A failed delete never
 // does, whatever its code, because the lookup had already found the volume.
-func (p *Provider) reclaimFromPool(ctx context.Context, pool golibvirt.StoragePool, volName string) error {
+func (p *Provider) reclaimFromPool(ctx context.Context, pool golibvirt.StoragePool, volName string) (found bool, err error) {
 	vol, err := call(ctx, p, func() (golibvirt.StorageVol, error) {
 		return p.client().StorageVolLookupByName(pool, volName)
 	})
 	switch {
 	case err == nil:
 	case isNoStorageVol(err):
-		return nil
+		return false, nil
 	case isContextErr(err):
-		return err
+		return false, err
 	case isInvalidState(err), isNoStoragePool(err):
 		// The pool could not be searched: it says nothing about the volume.
-		return &unsearchablePoolError{pool: pool.Name, err: fmt.Errorf(
+		return false, &unsearchablePoolError{pool: pool.Name, err: fmt.Errorf(
 			"looking up volume %q in storage pool %q: %w", volName, pool.Name, err)}
 	default:
-		return fmt.Errorf("looking up volume %q in storage pool %q: %w", volName, pool.Name, err)
+		return false, fmt.Errorf("looking up volume %q in storage pool %q: %w", volName, pool.Name, err)
 	}
 	// From here the volume was found. A delete that fails -- even with the same
 	// codes a stopped or vanished pool answers a lookup with -- is not an
@@ -2244,11 +2254,11 @@ func (p *Provider) reclaimFromPool(ctx context.Context, pool golibvirt.StoragePo
 	if err := callVoid(ctx, p, func() error { return p.client().StorageVolDelete(vol, 0) }); err != nil &&
 		!isNoStorageVol(err) {
 		if isContextErr(err) {
-			return err
+			return true, err
 		}
-		return fmt.Errorf("deleting volume %q from storage pool %q: %w", volName, pool.Name, err)
+		return true, fmt.Errorf("deleting volume %q from storage pool %q: %w", volName, pool.Name, err)
 	}
-	return nil
+	return true, nil
 }
 
 // deleteVolume removes a volume from a named pool, propagating anything that is

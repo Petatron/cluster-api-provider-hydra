@@ -1184,3 +1184,36 @@ func TestDeleteByNameSweepsOnPastItsReturnedStoppedPool(t *testing.T) {
 		t.Error("the pool listed after the returned own pool was not swept")
 	}
 }
+
+// Another pool that has already yielded one of the machine's volumes is where
+// leftovers are. If it then stops (or vanishes) before the second lookup, the
+// sweep keeps rather than skipping a volume that may well be there.
+func TestDeleteByNameKeepsWhenAPoolThatHeldALeftoverStopsMidSweep(t *testing.T) {
+	root, iso := rootVolumeName("worker-1"), cidataVolumeName("worker-1")
+	for name, change := range map[string]func(f *fakeLibvirt){
+		"stops":     func(f *fakeLibvirt) { f.pools[otherPool].active = false },
+		"redefined": func(f *fakeLibvirt) { f.redefinePool(otherPool) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, f := newFakeProvider(t)
+			f.addPool(otherPool, root, iso)
+			deleted := false
+			f.hook = func(method string) {
+				if method == "StorageVolDelete" {
+					deleted = true
+					return
+				}
+				if deleted && method == lookupVolByName {
+					f.mu.Lock()
+					change(f)
+					f.mu.Unlock()
+					deleted = false
+				}
+			}
+			err := p.DeleteByName(t.Context(), "worker-1", testPool)
+			if err == nil {
+				t.Fatal("DeleteByName succeeded although the pool that held one leftover could not be asked for the other")
+			}
+		})
+	}
+}
