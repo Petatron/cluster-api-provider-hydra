@@ -79,6 +79,9 @@ const readPoolXML = "StoragePoolGetXMLDesc"
 // otherPool is a pool that is not the machine's own.
 const otherPool = "other"
 
+// poolStops names the subtest where a pool stops mid-sweep.
+const poolStops = "stops"
+
 // StoragePoolFor must answer as Create resolves the pool, or the recorded pool
 // would send teardown somewhere Create never built.
 func TestStoragePoolForResolvesAsCreateDoes(t *testing.T) {
@@ -768,7 +771,7 @@ func TestDeleteByNameRetriesWhenItsPoolIsRedefinedMidSweep(t *testing.T) {
 // exist if the pool configuration changed between Create and a crash.
 func TestDeleteByNameSkipsAnotherPoolThatChangesMidSweep(t *testing.T) {
 	for name, change := range map[string]func(f *fakeLibvirt){
-		"stops":        func(f *fakeLibvirt) { f.pools["changing"].active = false },
+		poolStops:      func(f *fakeLibvirt) { f.pools["changing"].active = false },
 		"is redefined": func(f *fakeLibvirt) { f.redefinePool("changing") },
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1191,7 +1194,7 @@ func TestDeleteByNameSweepsOnPastItsReturnedStoppedPool(t *testing.T) {
 func TestDeleteByNameKeepsWhenAPoolThatHeldALeftoverStopsMidSweep(t *testing.T) {
 	root, iso := rootVolumeName("worker-1"), cidataVolumeName("worker-1")
 	for name, change := range map[string]func(f *fakeLibvirt){
-		"stops":     func(f *fakeLibvirt) { f.pools[otherPool].active = false },
+		poolStops:   func(f *fakeLibvirt) { f.pools[otherPool].active = false },
 		"redefined": func(f *fakeLibvirt) { f.redefinePool(otherPool) },
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1215,5 +1218,56 @@ func TestDeleteByNameKeepsWhenAPoolThatHeldALeftoverStopsMidSweep(t *testing.T) 
 				t.Fatal("DeleteByName succeeded although the pool that held one leftover could not be asked for the other")
 			}
 		})
+	}
+}
+
+// A pool that answered one lookup -- here "no such volume" for the root disk --
+// and then cannot be searched for the ISO changed during the sweep. It keeps
+// for a retry rather than being skipped as an idle pool.
+func TestDeleteByNameKeepsWhenAPoolThatAnsweredStopsMidSweep(t *testing.T) {
+	root, iso := rootVolumeName("worker-1"), cidataVolumeName("worker-1")
+	for name, change := range map[string]func(f *fakeLibvirt){
+		poolStops:   func(f *fakeLibvirt) { f.pools[otherPool].active = false },
+		"redefined": func(f *fakeLibvirt) { f.redefinePool(otherPool) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, f := newFakeProvider(t)
+			f.addPool(otherPool, iso)
+			f.afterVolLookup = func(pool, vol string) {
+				if pool == otherPool && vol == root {
+					change(f)
+					f.afterVolLookup = nil
+				}
+			}
+			err := p.DeleteByName(t.Context(), "worker-1", testPool)
+			if err == nil {
+				t.Fatal("DeleteByName succeeded although the pool changed between its two lookups")
+			}
+			if !f.hasVol(otherPool, iso) {
+				t.Fatal("the test setup is wrong: the ISO was deleted")
+			}
+		})
+	}
+}
+
+// The machine's pool answered "no such volume" by name, then -- re-pointed at
+// its old target -- holds the machine's disk by the time it is listed. It is
+// asked again through the listed handle, so the disk is reclaimed rather than
+// the earlier answer settling the sweep.
+func TestDeleteByNameAsksItsPoolAgainAfterTheList(t *testing.T) {
+	root := rootVolumeName("worker-1")
+	p, f := newFakeProvider(t)
+	f.hook = func(method string) {
+		if method == listPools {
+			f.mu.Lock()
+			f.pools[testPool].vols[root] = &fakeVol{}
+			f.mu.Unlock()
+		}
+	}
+	if err := p.DeleteByName(t.Context(), "worker-1", testPool); err != nil {
+		t.Fatalf("DeleteByName = %v", err)
+	}
+	if f.hasVol(testPool, root) {
+		t.Fatal("the disk that reappeared in the machine's own pool was not reclaimed")
 	}
 }

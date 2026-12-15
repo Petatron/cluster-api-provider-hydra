@@ -74,6 +74,9 @@ type fakeLibvirt struct {
 	// hook, when set, runs at the start of every call outside the lock, so a
 	// test can block a call or change state underneath it.
 	hook func(method string)
+	// afterVolLookup, when set, runs after each StorageVolLookupByName has
+	// settled its answer, with f.mu held, naming the pool and the volume asked.
+	afterVolLookup func(pool, vol string)
 
 	calls        []string
 	nextUUID     byte
@@ -662,6 +665,11 @@ func (f *fakeLibvirt) StorageVolCreateXML(pool golibvirt.StoragePool, desc strin
 
 func (f *fakeLibvirt) StorageVolLookupByName(pool golibvirt.StoragePool, name string) (golibvirt.StorageVol, error) {
 	defer f.mu.Unlock()
+	if after := f.afterVolLookup; after != nil {
+		// Runs with f.mu held, once the answer below is settled: it may change
+		// pools directly, and the change is seen by the next call.
+		defer after(pool.Name, name)
+	}
 	if err := f.enter("StorageVolLookupByName", name); err != nil {
 		return golibvirt.StorageVol{}, err
 	}
