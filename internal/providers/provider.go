@@ -400,6 +400,17 @@ type MachineProvider interface {
 	// deletion fails until it can be.
 	DeleteByName(ctx context.Context, name, storagePool string) error
 
+	// StoragePoolHoldsNone reports whether the storage pool named pool provably
+	// holds none of the volumes Create makes for the machine name: the pool is
+	// not defined, or it can be searched and holds neither. Anything short of
+	// proof -- a pool that cannot be searched now -- is false. An error is a
+	// failure to ask, and says nothing either way.
+	//
+	// The controller asks before it gives up a recorded pool that the cluster no
+	// longer resolves (see infrav1.StoragePoolAnnotation): the record is only
+	// safe to replace when nothing of the machine's can be in that pool.
+	StoragePoolHoldsNone(ctx context.Context, pool, name string) (bool, error)
+
 	// ClaimOwner records the UID in `to` as the machine's owner if, and only if,
 	// the UID in `from` is the owner recorded now -- an empty `from` meaning none
 	// is recorded. Otherwise it changes nothing and returns ErrOwnerMismatch. It

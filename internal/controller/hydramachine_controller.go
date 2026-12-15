@@ -576,24 +576,14 @@ func (r *HydraMachineReconciler) ensureMachine(ctx context.Context, prov provide
 		// And Create then builds in the recorded pool, whatever resolves now. A
 		// retry after the manager's default changed would otherwise put volumes
 		// in the new default while teardown protects only the recorded one.
-		resolved := prov.StoragePoolFor(spec.StoragePool)
-		pool, err := r.recordPlacement(ctx, machine, resolved, placement)
+		pool, note, err := r.poolToBuildIn(ctx, machine, prov, spec, placement)
 		if err != nil {
 			return nil, err
 		}
 		if pool != "" {
 			spec.StoragePool = pool
 		}
-		if pool != resolved {
-			// The record wins, which is right while volumes may be there -- but
-			// if that pool has since been removed, every Create fails with an
-			// error about a pool nobody configured any more. Say where it came
-			// from, so the way out (the annotation) is visible.
-			recordedNote = fmt.Sprintf(" (building in storage pool %q recorded in annotation %s; "+
-				"the cluster now resolves %q -- if no volumes of this machine exist in %q, "+
-				"removing the annotation lets it build there)",
-				pool, infrav1.StoragePoolAnnotation, resolved, pool)
-		}
+		recordedNote = note
 	default:
 		return nil, fmt.Errorf("searching for an existing machine: %w", findErr)
 	}
@@ -1369,9 +1359,78 @@ func (r *HydraMachineReconciler) recordPlacement(ctx context.Context, machine *i
 	return pool, nil
 }
 
+// poolToBuildIn records where Create is about to build and returns the pool
+// it must use, with a note for Create's error when that is a recorded pool the
+// cluster no longer resolves.
+func (r *HydraMachineReconciler) poolToBuildIn(ctx context.Context, machine *infrav1.HydraMachine,
+	prov providers.MachineProvider, spec providers.MachineSpec, placement string) (string, string, error) {
+	resolved := prov.StoragePoolFor(spec.StoragePool)
+	pool, err := r.recordPlacement(ctx, machine, resolved, placement)
+	if err != nil {
+		return "", "", err
+	}
+	if pool != resolved && pool != "" && resolved != "" {
+		if pool, err = r.releaseEmptyRecordedPool(ctx, machine, prov, spec.Name, pool, resolved); err != nil {
+			return "", "", err
+		}
+	}
+	if pool == resolved {
+		return pool, "", nil
+	}
+	// The record still wins: releaseEmptyRecordedPool could not prove the pool
+	// holds none of this machine's volumes -- it is stopped, or the check
+	// failed. If Create fails there, say where the pool came from, so the way
+	// out (the annotation) is visible.
+	return pool, fmt.Sprintf(" (building in storage pool %q recorded in annotation %s; "+
+		"the cluster now resolves %q, but %q could not be shown to hold none of this machine's volumes -- "+
+		"if it holds none, removing the annotation lets it build there)",
+		pool, infrav1.StoragePoolAnnotation, resolved, pool), nil
+}
+
+// releaseEmptyRecordedPool replaces a recorded storage pool the cluster no
+// longer resolves with the one it does, when -- and only when -- the backend
+// proves the recorded pool holds none of this machine's volumes. It returns the
+// pool Create must use.
+//
+// The record wins by default because an earlier Create may have left volumes
+// in it (see recordPlacement). But a recorded pool that has since been removed
+// would then fail every Create forever. Proof that nothing of the machine's is
+// there -- the pool is not defined, or it can be searched and holds neither
+// volume -- removes the reason to keep it, and the machine builds where its
+// cluster now says. Anything short of proof keeps the record: a pool that is
+// stopped, or a check that fails, leaves the error naming the annotation, as
+// before.
+//
+// Nothing else creates this machine's volumes between the check and Create:
+// only this controller builds them, one reconcile per object at a time.
+func (r *HydraMachineReconciler) releaseEmptyRecordedPool(ctx context.Context, machine *infrav1.HydraMachine,
+	prov providers.MachineProvider, name, recorded, resolved string) (string, error) {
+	log := logf.FromContext(ctx)
+	none, err := prov.StoragePoolHoldsNone(ctx, recorded, name)
+	if err != nil {
+		// Not proof either way; the record stands, and Create says why if it
+		// cannot build there.
+		log.Error(err, "Failed to check the recorded storage pool for this machine's volumes; keeping the record",
+			"recordedPool", recorded, "resolvedPool", resolved)
+		return recorded, nil
+	}
+	if !none {
+		return recorded, nil
+	}
+	patch := client.MergeFromWithOptions(machine.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	machine.Annotations[infrav1.StoragePoolAnnotation] = resolved
+	if err := r.Patch(ctx, machine, patch); err != nil {
+		return "", fmt.Errorf("re-recording storage pool %q in place of %q, which holds none of this machine's volumes: %w",
+			resolved, recorded, err)
+	}
+	log.Info("Re-recorded the storage pool, as the recorded one holds none of this machine's volumes",
+		"recordedPool", recorded, "resolvedPool", resolved)
+	return resolved, nil
+}
+
 // storagePoolOf is the pool a machine's volumes were created in, for teardown.
 //
-// The annotation recordStoragePool wrote is the answer. Without it -- a machine
+// The annotation recordPlacement wrote is the answer. Without it -- a machine
 // created before it existed, or one adopted rather than created -- the pool is
 // resolved again from the cluster, which is what Create would have used unless
 // the HydraCluster is gone or its pool changed since.

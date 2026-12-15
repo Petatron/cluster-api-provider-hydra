@@ -307,8 +307,15 @@ type HydraMachineStatus struct {
 const StandaloneAnnotation = "hydramachine.infrastructure.cluster.x-k8s.io/standalone"
 
 // StoragePoolAnnotation records the storage pool a machine's volumes were
-// created in. The controller writes it before the first Create and never
-// changes it; teardown reads it.
+// created in. The controller writes it before the first Create; teardown reads
+// it.
+//
+// The controller changes it in one case only (PET-59): when the cluster now
+// resolves a different pool and the backend proves the recorded one holds none
+// of the machine's volumes -- it is not defined, or it can be searched and
+// holds neither -- the record moves to the pool the cluster resolves, so a
+// removed pool cannot fail every Create forever. Short of that proof the
+// record stands.
 //
 // Teardown cannot work this out again. The HydraCluster that named the pool can
 // be gone by the time its machines are deleted, and the manager's default pool

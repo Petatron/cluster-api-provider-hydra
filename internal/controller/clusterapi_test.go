@@ -43,6 +43,13 @@ import (
 	"github.com/Petatron/cluster-api-provider-hydra/internal/providers/fake"
 )
 
+// Storage pools recorded on a machine by an earlier attempt, which the
+// cluster no longer resolves.
+const (
+	recordedFirstAttempt = "first-attempt"
+	recordedRemovedPool  = "removed-pool"
+)
+
 // These specs use a fake client rather than the envtest environment the rest of
 // the suite runs against, because they need Machine and Cluster objects to
 // exist. Cluster API's CRDs are not vendored into this repository -- only its Go
@@ -522,7 +529,7 @@ var _ = Describe("Cluster API linkage", func() {
 			// It may be where an earlier attempt left volumes. A retry resolving
 			// another pool must not erase the only record of that.
 			bare()
-			hm.Annotations = map[string]string{infrav1.StoragePoolAnnotation: "first-attempt"}
+			hm.Annotations = map[string]string{infrav1.StoragePoolAnnotation: recordedFirstAttempt}
 			secretName := linkSecretName
 			r := buildWithoutCluster(
 				ownerMachine(&secretName),
@@ -533,10 +540,72 @@ var _ = Describe("Cluster API linkage", func() {
 
 			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(reload(r).Annotations).To(HaveKeyWithValue(infrav1.StoragePoolAnnotation, "first-attempt"))
+			Expect(reload(r).Annotations).To(HaveKeyWithValue(infrav1.StoragePoolAnnotation, recordedFirstAttempt))
+			// It asked, and the pool could not be shown empty.
+			Expect(provider.HoldsNoneAsked).To(Equal([]string{recordedFirstAttempt}))
 			// And builds there: volumes split across two pools would leave
 			// teardown watching only one of them.
-			Expect(provider.LastSpec.StoragePool).To(Equal("first-attempt"))
+			Expect(provider.LastSpec.StoragePool).To(Equal(recordedFirstAttempt))
+		})
+
+		It("gives up a recorded pool that provably holds none of the machine's volumes", func() {
+			// Removed since the record was written: building there would fail
+			// forever. With proof that nothing of the machine's is in it, the
+			// record moves to the pool the cluster resolves now, and Create
+			// builds there.
+			bare()
+			hm.Annotations = map[string]string{infrav1.StoragePoolAnnotation: recordedRemovedPool}
+			provider.PoolsHoldingNone = map[string]bool{recordedRemovedPool: true}
+			secretName := linkSecretName
+			r := buildWithoutCluster(
+				ownerMachine(&secretName),
+				bootstrapSecret(secretName, map[string][]byte{bootstrapDataSecretKey: []byte("#cloud-config\n")}),
+				owningCluster(nil),
+				verifiedHydraCluster(nil),
+			)
+
+			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(provider.HoldsNoneAsked).To(Equal([]string{recordedRemovedPool}))
+			Expect(reload(r).Annotations).To(HaveKeyWithValue(infrav1.StoragePoolAnnotation, linkPool))
+			Expect(provider.LastSpec.StoragePool).To(Equal(linkPool))
+		})
+
+		It("keeps the recorded pool when it cannot be shown to hold none of the machine's volumes", func() {
+			// A failed check is not proof. The record stands, as it did before
+			// the check existed.
+			bare()
+			hm.Annotations = map[string]string{infrav1.StoragePoolAnnotation: recordedFirstAttempt}
+			provider.PoolsHoldingNone = map[string]bool{recordedFirstAttempt: true}
+			provider.HoldsNoneErr = errors.New("hypervisor unreachable")
+			secretName := linkSecretName
+			r := buildWithoutCluster(
+				ownerMachine(&secretName),
+				bootstrapSecret(secretName, map[string][]byte{bootstrapDataSecretKey: []byte("#cloud-config\n")}),
+				owningCluster(nil),
+				verifiedHydraCluster(nil),
+			)
+
+			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(reload(r).Annotations).To(HaveKeyWithValue(infrav1.StoragePoolAnnotation, recordedFirstAttempt))
+			Expect(provider.LastSpec.StoragePool).To(Equal(recordedFirstAttempt))
+		})
+
+		It("does not ask about a recorded pool the cluster still resolves", func() {
+			bare()
+			hm.Annotations = map[string]string{infrav1.StoragePoolAnnotation: linkPool}
+			secretName := linkSecretName
+			r := buildWithoutCluster(
+				ownerMachine(&secretName),
+				bootstrapSecret(secretName, map[string][]byte{bootstrapDataSecretKey: []byte("#cloud-config\n")}),
+				owningCluster(nil),
+				verifiedHydraCluster(nil),
+			)
+
+			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(provider.HoldsNoneAsked).To(BeEmpty())
 		})
 
 		It("names the recorded pool when building there fails", func() {
@@ -544,8 +613,8 @@ var _ = Describe("Cluster API linkage", func() {
 			// about a pool nobody configures any more. The error has to point at
 			// the annotation, or the way out is invisible.
 			bare()
-			hm.Annotations = map[string]string{infrav1.StoragePoolAnnotation: "removed-pool"}
-			provider.CreateErr = errors.New(`storage pool "removed-pool" does not exist`)
+			hm.Annotations = map[string]string{infrav1.StoragePoolAnnotation: recordedRemovedPool}
+			provider.CreateErr = errors.New(`storage pool recordedRemovedPool does not exist`)
 			secretName := linkSecretName
 			r := buildWithoutCluster(
 				ownerMachine(&secretName),
