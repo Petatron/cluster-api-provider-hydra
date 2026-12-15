@@ -87,6 +87,13 @@ type Provider struct {
 	// DefaultStoragePool is what StoragePoolFor answers for an empty request.
 	DefaultStoragePool string
 
+	// PoolsHoldingNone names the pools StoragePoolHoldsNone answers true for;
+	// every other pool answers false, the cautious answer. HoldsNoneErr makes
+	// the call fail, and HoldsNoneAsked records each pool it was asked about.
+	PoolsHoldingNone map[string]bool
+	HoldsNoneErr     error
+	HoldsNoneAsked   []string
+
 	// ReadyOnCreate controls whether machines report Ready immediately. Real
 	// backends usually do not, so the default of false is the honest one.
 	ReadyOnCreate bool
@@ -271,6 +278,18 @@ func (p *Provider) Delete(_ context.Context, id string) error {
 	}
 	p.deleteLocked(id)
 	return nil
+}
+
+// StoragePoolHoldsNone implements providers.MachineProvider.
+func (p *Provider) StoragePoolHoldsNone(_ context.Context, pool, _ string) (bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.HoldsNoneAsked = append(p.HoldsNoneAsked, pool)
+	if p.HoldsNoneErr != nil {
+		return false, p.HoldsNoneErr
+	}
+	return p.PoolsHoldingNone[pool], nil
 }
 
 // DeleteByName implements providers.MachineProvider.

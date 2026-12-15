@@ -143,6 +143,13 @@ func (p *Instrumented) DeleteByName(ctx context.Context, name, storagePool strin
 	return err
 }
 
+func (p *Instrumented) StoragePoolHoldsNone(ctx context.Context, pool, name string) (bool, error) {
+	start := time.Now()
+	none, err := p.MachineProvider.StoragePoolHoldsNone(ctx, pool, name)
+	p.observe("StoragePoolHoldsNone", start, err)
+	return none, err
+}
+
 func (p *Instrumented) EnsureInfrastructure(ctx context.Context, spec InfrastructureSpec) error {
 	start := time.Now()
 	err := p.MachineProvider.EnsureInfrastructure(ctx, spec)

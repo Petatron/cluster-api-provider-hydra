@@ -124,6 +124,10 @@ func TestInstrumentedTimesEveryOperation(t *testing.T) {
 		"DeleteByName": func() error {
 			return p.DeleteByName(t.Context(), "worker-1", "")
 		},
+		"StoragePoolHoldsNone": func() error {
+			_, err := p.StoragePoolHoldsNone(t.Context(), "pool", "worker-1")
+			return err
+		},
 		"EnsureInfrastructure": func() error {
 			return p.EnsureInfrastructure(t.Context(), InfrastructureSpec{})
 		},
@@ -219,6 +223,11 @@ func (p *recordingProvider) FindByName(_ context.Context, _ string) (*MachineSta
 func (p *recordingProvider) Delete(_ context.Context, _ string) error {
 	p.lastOp = "Delete"
 	return p.err
+}
+
+func (p *recordingProvider) StoragePoolHoldsNone(_ context.Context, _, _ string) (bool, error) {
+	p.lastOp = "StoragePoolHoldsNone"
+	return false, p.err
 }
 
 func (p *recordingProvider) DeleteByName(_ context.Context, _, _ string) error {

@@ -20,7 +20,6 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
-	"path"
 	"slices"
 	"sync"
 	"testing"
@@ -75,16 +74,25 @@ type fakeLibvirt struct {
 	// hook, when set, runs at the start of every call outside the lock, so a
 	// test can block a call or change state underneath it.
 	hook func(method string)
+	// afterVolLookup, when set, runs after each StorageVolLookupByName has
+	// settled its answer, with f.mu held, naming the pool and the volume asked.
+	afterVolLookup func(pool, vol string)
 
-	calls    []string
-	nextUUID byte
+	calls        []string
+	nextUUID     byte
+	nextPoolUUID byte
 }
 
 type fakePool struct {
 	name   string
 	dir    string
 	active bool
-	vols   map[string]*fakeVol
+	// uuid identifies this definition. libvirt resolves a volume call by the
+	// UUID of the pool handle it is given, so a handle taken before the pool
+	// was undefined and defined again answers "no such pool" (observed on
+	// libvirt 12.0.0 for PET-59); redefinePool stands in for that.
+	uuid byte
+	vols map[string]*fakeVol
 	// xml, when set, is what StoragePoolGetXMLDesc returns instead of a dir
 	// pool rooted at dir.
 	xml string
@@ -140,12 +148,25 @@ func lvErr(code golibvirt.ErrorNumber) error {
 
 // addPool defines an active pool whose volumes live under /pools/<name>.
 func (f *fakeLibvirt) addPool(name string, vols ...string) *fakePool {
-	p := &fakePool{name: name, dir: "/pools/" + name, active: true, vols: map[string]*fakeVol{}}
+	f.nextPoolUUID++
+	p := &fakePool{name: name, dir: "/pools/" + name, active: true, vols: map[string]*fakeVol{}, uuid: f.nextPoolUUID}
 	for _, v := range vols {
 		p.vols[v] = &fakeVol{}
 	}
 	f.pools[name] = p
 	return p
+}
+
+// redefinePool gives a pool a new identity, as undefining it and defining it
+// again does: handles taken before no longer resolve. Call with f.mu held when
+// a call may be in flight.
+func (f *fakeLibvirt) redefinePool(name string) {
+	f.nextPoolUUID++
+	f.pools[name].uuid = f.nextPoolUUID
+}
+
+func (p *fakePool) handle() golibvirt.StoragePool {
+	return golibvirt.StoragePool{Name: p.name, UUID: golibvirt.UUID{15: p.uuid}}
 }
 
 func (f *fakeLibvirt) addDomain(name, desc string, active bool) *fakeDomain {
@@ -540,7 +561,7 @@ func (f *fakeLibvirt) ConnectListAllStoragePools(_ int32, flags golibvirt.Connec
 	slices.Sort(names)
 	out := make([]golibvirt.StoragePool, 0, len(names))
 	for _, n := range names {
-		out = append(out, golibvirt.StoragePool{Name: n})
+		out = append(out, f.pools[n].handle())
 	}
 	return out, uint32(len(out)), nil
 }
@@ -550,15 +571,29 @@ func (f *fakeLibvirt) StoragePoolLookupByName(name string) (golibvirt.StoragePoo
 	if err := f.enter("StoragePoolLookupByName", name); err != nil {
 		return golibvirt.StoragePool{}, err
 	}
-	if _, ok := f.pools[name]; !ok {
+	p, ok := f.pools[name]
+	if !ok {
 		return golibvirt.StoragePool{}, lvErr(golibvirt.ErrNoStoragePool)
 	}
-	return golibvirt.StoragePool{Name: name}, nil
+	return p.handle(), nil
 }
 
 func (f *fakeLibvirt) pool(name string) (*fakePool, error) {
 	p, ok := f.pools[name]
 	if !ok {
+		return nil, lvErr(golibvirt.ErrNoStoragePool)
+	}
+	return p, nil
+}
+
+// poolByHandle resolves a handle the way libvirt does: by its UUID when it
+// carries one, so a pool re-defined since the handle was taken is not found.
+func (f *fakeLibvirt) poolByHandle(h golibvirt.StoragePool) (*fakePool, error) {
+	p, err := f.pool(h.Name)
+	if err != nil {
+		return nil, err
+	}
+	if h.UUID != (golibvirt.UUID{}) && h.UUID != p.handle().UUID {
 		return nil, lvErr(golibvirt.ErrNoStoragePool)
 	}
 	return p, nil
@@ -598,7 +633,7 @@ func (f *fakeLibvirt) StoragePoolGetXMLDesc(pool golibvirt.StoragePool, _ golibv
 	if err := f.enter("StoragePoolGetXMLDesc", pool.Name); err != nil {
 		return "", err
 	}
-	p, err := f.pool(pool.Name)
+	p, err := f.poolByHandle(pool)
 	if err != nil {
 		return "", err
 	}
@@ -630,34 +665,27 @@ func (f *fakeLibvirt) StorageVolCreateXML(pool golibvirt.StoragePool, desc strin
 
 func (f *fakeLibvirt) StorageVolLookupByName(pool golibvirt.StoragePool, name string) (golibvirt.StorageVol, error) {
 	defer f.mu.Unlock()
+	if after := f.afterVolLookup; after != nil {
+		// Runs with f.mu held, once the answer below is settled: it may change
+		// pools directly, and the change is seen by the next call.
+		defer after(pool.Name, name)
+	}
 	if err := f.enter("StorageVolLookupByName", name); err != nil {
 		return golibvirt.StorageVol{}, err
 	}
-	p, err := f.activePool(pool.Name)
+	p, err := f.poolByHandle(pool)
 	if err != nil {
 		return golibvirt.StorageVol{}, err
+	}
+	if !p.active {
+		// libvirt 12.0.0 answers this for every name in a stopped pool, present
+		// or not (PET-59, observed on hardware).
+		return golibvirt.StorageVol{}, lvErr(golibvirt.ErrOperationInvalid)
 	}
 	if _, ok := p.vols[name]; !ok {
 		return golibvirt.StorageVol{}, lvErr(golibvirt.ErrNoStorageVol)
 	}
 	return golibvirt.StorageVol{Pool: pool.Name, Name: name}, nil
-}
-
-func (f *fakeLibvirt) StorageVolLookupByPath(volPath string) (golibvirt.StorageVol, error) {
-	defer f.mu.Unlock()
-	if err := f.enter("StorageVolLookupByPath", volPath); err != nil {
-		return golibvirt.StorageVol{}, err
-	}
-	// Only running pools are searched; a volume in a stopped one is not found.
-	for _, p := range f.pools {
-		if !p.active || path.Dir(volPath) != p.dir {
-			continue
-		}
-		if _, ok := p.vols[path.Base(volPath)]; ok {
-			return golibvirt.StorageVol{Pool: p.name, Name: path.Base(volPath)}, nil
-		}
-	}
-	return golibvirt.StorageVol{}, lvErr(golibvirt.ErrNoStorageVol)
 }
 
 func (f *fakeLibvirt) StorageVolGetPath(vol golibvirt.StorageVol) (string, error) {

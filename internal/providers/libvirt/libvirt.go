@@ -222,7 +222,6 @@ type client interface {
 	StoragePoolGetXMLDesc(pool golibvirt.StoragePool, flags golibvirt.StorageXMLFlags) (string, error)
 	StorageVolCreateXML(pool golibvirt.StoragePool, desc string, flags golibvirt.StorageVolCreateFlags) (golibvirt.StorageVol, error)
 	StorageVolLookupByName(pool golibvirt.StoragePool, name string) (golibvirt.StorageVol, error)
-	StorageVolLookupByPath(path string) (golibvirt.StorageVol, error)
 	StorageVolGetPath(vol golibvirt.StorageVol) (string, error)
 	StorageVolUpload(vol golibvirt.StorageVol, r io.Reader, offset, length uint64, flags golibvirt.StorageVolUploadFlags) error
 	StorageVolDelete(vol golibvirt.StorageVol, flags golibvirt.StorageVolDeleteFlags) error
@@ -1740,9 +1739,20 @@ func (p *Provider) DeleteByName(ctx context.Context, name, storagePool string) e
 	dom, err := call(ctx, p, func() (golibvirt.Domain, error) {
 		return p.client().DomainLookupByName(name)
 	})
+	if storagePool == "" {
+		storagePool = p.cfg.StoragePool
+	}
 	switch {
 	case err == nil:
-		return p.deleteDomain(ctx, dom)
+		// Then sweep as well. Reclaiming through the domain can find nothing
+		// while a volume is still reachable -- the domain undefined underneath
+		// the teardown, or its disk's directory owned by no pool any more -- and
+		// a caller that reached this by name has no ID-based delete followed by
+		// a sweep to catch it.
+		if err := p.deleteDomain(ctx, dom); err != nil {
+			return err
+		}
+		return p.sweepLeftovers(ctx, name, storagePool)
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return err
 	case !isNotFound(err):
@@ -1763,130 +1773,203 @@ func (p *Provider) DeleteByName(ctx context.Context, name, storagePool string) e
 	// the ISO behind -- and a sweep that only knew about the qcow2 would report
 	// success and orphan it.
 	//
+	//
 	// The machine's own pool is the one a leftover could be in. When the caller
 	// does not know it, the pool Create would have used is the configured one.
-	if storagePool == "" {
-		storagePool = p.cfg.StoragePool
+	return p.sweepLeftovers(ctx, name, storagePool)
+}
+
+// sweepLeftovers removes a domain-less machine's volumes from every pool that
+// can hold them.
+//
+// The machine's own pool, ownPool, is where Create put its volumes: the
+// controller records it before the first Create. It is asked directly, by
+// name first, so a stopped own pool is reported by name even if the list
+// fails. If it is in the list too it is asked again there, so its last answer
+// comes after the list like every other pool's, and a definition changed in
+// between -- re-pointed at another target and back -- cannot settle it.
+//
+//	own pool                                    result
+//	StoragePoolLookupByName: no such pool       let go: undefined, nothing reachable through libvirt
+//	                                            can delete what it held; if it is defined again,
+//	                                            the next sweep looks there again
+//	lookup fails otherwise                      keep
+//	each volume, by reclaimFromPool:
+//	  gone (deleted, or not there)              next volume
+//	  not running                               keep, naming the pool: start it or undefine it
+//	  vanished or re-defined since the lookup   keep; the retry looks it up again
+//	  anything else                             keep
+//	in the list (whether or not already asked)  asked again through the listed handle, with the
+//	                                            rules above
+//
+// The other pools are swept after, from one list of every pool, and they are
+// best effort in one direction only: a leftover there could only exist if the
+// pool configuration changed between a Create and a crash, so a pool that
+// cannot be searched -- its lookup answers that it is not running, or that it
+// vanished since the list -- is skipped (logged at V(1);
+// the controller sweeps after every deletion, and failing on those would hold
+// every machine on the host in Deleting over a pool that may have nothing to
+// do with Hydra). A list or lookup that fails outright still fails the call,
+// and so does a delete that fails with ANY code, those two included: the
+// lookup had found the leftover, so it is known to be there. The skip is for a
+// pool that could not be searched from its first lookup: one that answered a
+// lookup and then could not answer the next changed during the sweep, and
+// keeps. That is a retry, not a guarantee -- the retry finds it stopped from
+// the start and skips it unless it is back -- so it only stops a pool changing
+// under one sweep from settling that sweep.
+//
+// The other pools are swept even when the own pool keeps, so what can be
+// reclaimed now is, and the own pool's reason is what the call returns.
+func (p *Provider) sweepLeftovers(ctx context.Context, name, ownPool string) error {
+	vols := []string{rootVolumeName(name), cidataVolumeName(name)}
+	var ownErr error
+	if ownPool != "" {
+		if ownErr = p.sweepOwnPool(ctx, ownPool, vols); isContextErr(ownErr) {
+			return ownErr
+		}
 	}
-	for _, volName := range []string{rootVolumeName(name), cidataVolumeName(name)} {
-		if err := p.deleteVolumeAnyPool(ctx, volName, storagePool); err != nil {
+
+	pools, _, err := call2(ctx, p, func() ([]golibvirt.StoragePool, uint32, error) {
+		return p.client().ConnectListAllStoragePools(1, 0)
+	})
+	if err != nil {
+		if isContextErr(err) {
 			return err
+		}
+		// Do not settle for the own pool. A domain-less partial can be in a pool
+		// that is no longer configured, and reporting success would let the
+		// controller release the finalizer over it.
+		return errors.Join(ownErr, fmt.Errorf("libvirt: listing storage pools to sweep %q: %w", name, err))
+	}
+	for _, pool := range pools {
+		if pool.Name == ownPool {
+			if ownErr != nil {
+				continue
+			}
+			// Asked again, through the listed handle, even when the lookup by
+			// name already answered: the definition may have changed in
+			// between -- re-pointed at another target and back, or let go as
+			// undefined and defined again -- and the pool's last answer has to
+			// come after the list, like every other pool's. Its own pool's
+			// rules apply, never the skip for someone else's.
+			if ownErr = p.sweepOwnHandle(ctx, pool, vols); isContextErr(ownErr) {
+				return ownErr
+			}
+			continue
+		}
+		// answered: a lookup in this pool has already been answered -- the
+		// volume was there and is deleted, or the pool ran and did not hold
+		// it. A pool that answered and then cannot be searched changed during
+		// the sweep; that keeps, for a retry, rather than skipping a volume
+		// that may be there. The retry finds it stopped from the start and
+		// skips it like any idle pool unless it has come back: the skip is a
+		// policy for other pools, and this only stops a pool changing under
+		// one sweep from settling it.
+		answered := false
+		for _, volName := range vols {
+			err := p.reclaimFromPool(ctx, pool, volName)
+			if err == nil {
+				answered = true
+				continue
+			}
+			if isContextErr(err) {
+				return err
+			}
+			if poolUnsearchable(err) && !answered {
+				// Once per pool, at V(1): every deletion sweeps, so an Info line
+				// would repeat for each idle pool on the host forever.
+				logf.FromContext(ctx).V(1).Info("Skipping a storage pool the leftover sweep cannot search",
+					"pool", pool.Name, "machine", name, "machinePool", ownPool, "reason", err.Error())
+				break
+			}
+			return errors.Join(ownErr, fmt.Errorf("libvirt: %w", err))
+		}
+	}
+	return ownErr
+}
+
+// sweepOwnPool is sweepLeftovers' first answer for the machine's own pool,
+// looked up by name. nil means its volumes are gone from it, or it is not
+// defined and was let go.
+func (p *Provider) sweepOwnPool(ctx context.Context, ownPool string, vols []string) error {
+	pool, err := call(ctx, p, func() (golibvirt.StoragePool, error) {
+		return p.client().StoragePoolLookupByName(ownPool)
+	})
+	switch {
+	case err == nil:
+	case isContextErr(err):
+		return err
+	case isNoStoragePool(err):
+		return nil
+	default:
+		return fmt.Errorf("libvirt: looking up storage pool %q to sweep %q: %w", ownPool, vols[0], err)
+	}
+	return p.sweepOwnHandle(ctx, pool, vols)
+}
+
+// sweepOwnHandle asks the machine's own pool, through a handle already taken,
+// for each of its volumes, with the own pool's rules: stopped, vanished, or
+// any other failure keeps.
+func (p *Provider) sweepOwnHandle(ctx context.Context, pool golibvirt.StoragePool, vols []string) error {
+	ownPool := pool.Name
+	for _, volName := range vols {
+		err := p.reclaimFromPool(ctx, pool, volName)
+		switch {
+		case err == nil:
+		case isContextErr(err):
+			return err
+		case poolStopped(err):
+			return fmt.Errorf("libvirt: storage pool %q, where %q would be, is not running; "+
+				"start it so teardown can finish, or undefine it to abandon what it holds: %w", ownPool, volName, err)
+		default:
+			return fmt.Errorf("libvirt: %w", err)
 		}
 	}
 	return nil
 }
 
-// deleteVolumeAnyPool removes a volume from whichever running pool holds it.
+// StoragePoolHoldsNone implements providers.MachineProvider.
 //
-// Used for domain-less leftovers, where the domain XML that would normally name
-// the pool no longer exists.
-//
-// A stopped pool cannot be searched: libvirt refuses volume calls against it,
-// and its contents are unknowable. Only one stopped pool matters, though: the
-// machine's own, ownPool, where Create put its volumes. If that one is stopped
-// the leftover could be in it, and reporting success would release the
-// finalizer over a disk nobody can find again -- so the call fails, naming it,
-// and the next attempt finishes once an operator starts it.
-//
-// What decides that is whether ownPool was actually swept, not whether it
-// shows up as stopped. Running and stopped pools come from two separate list
-// calls, and a pool started between them is in neither -- which is exactly
-// what an operator does on reading that error. So an own pool missing from the
-// sweep fails the call whatever its state now; the retry finds it running.
-// Only a pool that no longer exists at all is let go.
-//
-// Any other stopped pool is skipped and logged. The controller sweeps after
-// every deletion, so failing on those would hold every machine on the host in
-// Deleting -- stalling scale-down and cluster deletion -- over a pool that may
-// have nothing to do with Hydra, to guard against a leftover that could only
-// be there if the pool configuration changed between Create and a crash. The
-// stopped-pool list feeds only that log line, so a failure to list is logged
-// too, not returned.
-func (p *Provider) deleteVolumeAnyPool(ctx context.Context, volName, ownPool string) error {
-	pools, _, err := call2(ctx, p, func() ([]golibvirt.StoragePool, uint32, error) {
-		return p.client().ConnectListAllStoragePools(1, golibvirt.ConnectListStoragePoolsActive)
-	})
+// True only on proof: the pool is not defined, or it runs and answers "no such
+// volume" for both names. A stopped pool cannot answer for its contents, and
+// one that vanishes or is re-defined between the two calls has answered
+// nothing, so both are false, not errors. Errors are failures to ask.
+func (p *Provider) StoragePoolHoldsNone(ctx context.Context, poolName, name string) (bool, error) {
+	ctx, cancel, err := p.begin(ctx)
 	if err != nil {
-		// Do not fall back to the configured pool. A domain-less partial can be in
-		// a pool that is no longer configured, and looking only at the current one
-		// would find nothing, report success, and let the controller release the
-		// finalizer -- orphaning that qcow2 permanently. Propagating keeps the
-		// finalizer until an exhaustive sweep is actually possible.
-		if isContextErr(err) {
-			return err
-		}
-		return fmt.Errorf("libvirt: listing storage pools to find %q: %w", volName, err)
+		return false, err
 	}
+	defer cancel()
 
-	ownSwept := false
-	for _, pool := range pools {
-		vol, err := call(ctx, p, func() (golibvirt.StorageVol, error) {
+	pool, err := call(ctx, p, func() (golibvirt.StoragePool, error) {
+		return p.client().StoragePoolLookupByName(poolName)
+	})
+	switch {
+	case err == nil:
+	case isNoStoragePool(err):
+		return true, nil
+	case isContextErr(err):
+		return false, err
+	default:
+		return false, fmt.Errorf("libvirt: looking up storage pool %q: %w", poolName, err)
+	}
+	for _, volName := range []string{rootVolumeName(name), cidataVolumeName(name)} {
+		_, err := call(ctx, p, func() (golibvirt.StorageVol, error) {
 			return p.client().StorageVolLookupByName(pool, volName)
-		})
-		// The own pool counts as swept only once libvirt has answered for its
-		// contents. A pool that vanished between the list and this lookup has
-		// told nothing, and is settled by the own-pool check below.
-		switch {
-		case err == nil, isNoStorageVol(err):
-			if pool.Name == ownPool {
-				ownSwept = true
-			}
-		case isNotFound(err):
-			// The pool itself is gone since the list was taken.
-			continue
-		default:
-			return fmt.Errorf("libvirt: looking up volume %q in pool %q: %w", volName, pool.Name, err)
-		}
-		if err != nil {
-			continue
-		}
-		if err := callVoid(ctx, p, func() error { return p.client().StorageVolDelete(vol, 0) }); err != nil &&
-			!isNotFound(err) {
-			return fmt.Errorf("libvirt: deleting volume %q from pool %q: %w", volName, pool.Name, err)
-		}
-	}
-
-	if ownPool != "" && !ownSwept {
-		_, err := call(ctx, p, func() (golibvirt.StoragePool, error) {
-			return p.client().StoragePoolLookupByName(ownPool)
 		})
 		switch {
 		case err == nil:
-			return fmt.Errorf("libvirt: storage pool %q, where %q would be, was not running when it was swept; "+
-				"start it so teardown can finish, or undefine it to abandon what it holds", ownPool, volName)
+			return false, nil
+		case isNoStorageVol(err):
+		case isInvalidState(err), isNoStoragePool(err):
+			return false, nil
 		case isContextErr(err):
-			return err
-		case !isNotFound(err):
-			return fmt.Errorf("libvirt: looking up storage pool %q to find %q: %w", ownPool, volName, err)
+			return false, err
+		default:
+			return false, fmt.Errorf("libvirt: looking up volume %q in storage pool %q: %w", volName, poolName, err)
 		}
-		// Undefined: nothing reachable through libvirt can delete what it held.
-		// If it is ever defined again, the next sweep looks there again.
 	}
-
-	stopped, _, err := call2(ctx, p, func() ([]golibvirt.StoragePool, uint32, error) {
-		return p.client().ConnectListAllStoragePools(1, golibvirt.ConnectListStoragePoolsInactive)
-	})
-	if err != nil {
-		// A cancelled or expired context ends the call, as everywhere else in
-		// teardown, and unwrapped: the caller asked to stop, and reporting
-		// success would release the finalizer on a call that did not finish.
-		if isContextErr(err) {
-			return err
-		}
-		logf.FromContext(ctx).Error(err, "Failed to list stopped storage pools; skipped pools will not be logged",
-			"volume", volName)
-		return nil
-	}
-	for _, pool := range stopped {
-		if pool.Name == ownPool {
-			continue
-		}
-		// V(1): every deletion sweeps, so an Info line here would repeat for
-		// each idle pool on the host forever.
-		logf.FromContext(ctx).V(1).Info("Skipping a stopped storage pool in the leftover sweep",
-			"pool", pool.Name, "volume", volName, "machinePool", ownPool)
-	}
-	return nil
+	return true, nil
 }
 
 func (p *Provider) deleteDomain(ctx context.Context, dom golibvirt.Domain) error {
@@ -2006,120 +2089,99 @@ func (p *Provider) diskSourcesOf(ctx context.Context, dom golibvirt.Domain) ([]d
 	return out, nil
 }
 
-// deleteVolumeByPath removes the volume a domain's disk points at.
+// deleteVolumeByPath removes the volume a domain's disk points at, or proves
+// it is gone, by asking the pool that owns the disk's directory.
 //
-// Preferred over deleteVolume during teardown because it needs no pool name.
-// libvirt resolves the path to whichever pool actually contains it, so a machine
-// created before --libvirt-storage-pool changed is still reclaimed from the pool
-// it was really built in.
-func (p *Provider) deleteVolumeByPath(ctx context.Context, path string) error {
-	lookup := func() (golibvirt.StorageVol, error) {
-		return call(ctx, p, func() (golibvirt.StorageVol, error) {
-			return p.client().StorageVolLookupByPath(path)
-		})
-	}
-	vol, err := lookup()
-	if err != nil {
-		if !isNotFound(err) {
-			return fmt.Errorf("libvirt: looking up volume at %q: %w", path, err)
-		}
-		if err := p.confirmReclaimed(ctx, path); err != nil {
-			return err
-		}
-		// Look again before believing it. The miss and the stopped-pool list are
-		// two snapshots, and a pool started between them -- what an operator
-		// does on reading confirmReclaimed's error -- is in neither: not running
-		// for the lookup, not stopped for the list. Started, it now resolves.
-		// Fooling this would take the pool stopping, starting and stopping again
-		// across three calls.
-		if vol, err = lookup(); err != nil {
-			if isNotFound(err) {
-				return nil
-			}
-			return fmt.Errorf("libvirt: looking up volume at %q again: %w", path, err)
-		}
-	}
-	if err := callVoid(ctx, p, func() error { return p.client().StorageVolDelete(vol, 0) }); err != nil &&
-		!isNotFound(err) {
-		return fmt.Errorf("libvirt: deleting volume at %q: %w", path, err)
-	}
-	return nil
-}
-
-// confirmReclaimed decides what a path lookup that found nothing means.
+// Not libvirt's path index (StorageVolLookupByPath). That searches only
+// running pools, so a volume in a stopped pool reads as not found -- exactly
+// like one that is gone -- and telling the two apart took a second list of the
+// stopped pools and a second look by path. Every one of those snapshots could
+// miss a pool that changed state between them (PET-58 went through eight
+// review rounds of such windows). Asking the owning pool by name gets one
+// answer that says which it is: libvirt 12.0.0, observed on hardware for
+// PET-59, answers "operation invalid" for any name in a stopped pool, present
+// or not, and "no such volume" only from a running pool that does not hold it.
 //
-// libvirt resolves a path only against running pools. A volume in a stopped
-// pool is reported as not found, exactly like one that is gone. Taking that at
-// face value is how teardown used to orphan disks: the domain was undefined,
-// which dropped the only record of where both volumes were, and the finalizer
-// was released over files still on disk.
+// "Keep" means return an error: the domain stays defined, the finalizer stays,
+// and Delete is retried.
 //
-// The whole decision, with deleteVolumeByPath's two lookups around it. "Keep"
-// means return an error: the domain stays defined, the finalizer stays, and
-// Delete is retried.
+//	every defined pool, one list (running and stopped together)  result
+//	the list fails                                               keep
+//	a pool cannot be ruled out (poolsOwningDir)                  keep
+//	no pool keeps its volumes in the disk's directory            gone
+//	pools that do: each one asked by reclaimFromPool             delete where found; keep if any keeps
 //
-//	first lookup   stopped pools (this function)          second lookup   result
-//	found          -                                      -               delete it
-//	other error    -                                      -               keep
-//	miss           one keeps its volumes in path's dir    -               keep, until it runs
-//	miss           cannot be checked (list, XML, parse,   -               keep
-//	               no target path, context)
-//	miss           none keeps them there                  found           delete it (pool started mid-check)
-//	miss           none keeps them there                  other error     keep
-//	miss           none keeps them there                  miss            reclaimed
-//
-// The last row is "gone" for two reasons that look identical: the volume was
-// deleted (an earlier attempt that then failed to undefine), or it is in no
+// "Gone" with no owning pool covers two cases that look identical: the volume
+// was deleted (an earlier attempt that then failed to undefine), or it is in no
 // pool libvirt knows -- a pool undefined with its files left behind. Nothing
 // reachable through libvirt can delete that file now, and an undefined pool may
 // never come back, so keeping the domain for it would wait with no defined end.
+// A pool undefined at the moment of the list and defined again a moment later
+// is indistinguishable from that, and is let go the same way.
 //
-// A pool that vanishes between the stopped-pool list and reading its XML is
-// different, and keeps: undefine-then-define is an ordinary way to edit a pool,
-// so it may be back in a moment, holding the disk. That costs one retry, which
-// either finds it again or does not list it at all.
-//
-// Pools whose volumes are never host paths (networkPoolTypes) cannot hold a disk
-// a domain names by file, so they are not a reason to keep anything.
-func (p *Provider) confirmReclaimed(ctx context.Context, volPath string) error {
-	stopped, err := p.stoppedPools(ctx)
+// The directory match is a string comparison after filepath.Clean, which is
+// how libvirt itself matches a path to a dir-like pool: it does not resolve
+// symlinks either. A pool re-defined under another spelling of the same
+// directory (a symlink, a bind mount) would not match, and its volumes were
+// never reachable by the path the domain records. Domains name the path
+// StorageVolGetPath returned at Create, which is the pool's target plus the
+// volume name, so a pool that is not re-defined always matches.
+func (p *Provider) deleteVolumeByPath(ctx context.Context, volPath string) error {
+	owners, err := p.poolsOwningDir(ctx, filepath.Dir(volPath))
 	if err != nil {
-		return fmt.Errorf("libvirt: volume at %q was not found, and a stopped pool holding it cannot be ruled out: %w",
-			volPath, err)
+		if isContextErr(err) {
+			return err
+		}
+		return fmt.Errorf("libvirt: cannot rule out a storage pool holding the volume at %q: %w", volPath, err)
 	}
-	dir := filepath.Dir(volPath)
-	for _, sp := range stopped {
-		if filepath.Clean(sp.dir) == dir {
-			return fmt.Errorf("libvirt: storage pool %q, which holds %q, is not running; "+
-				"keeping the domain until it is so its disks can be reclaimed", sp.name, volPath)
+	for _, pool := range owners {
+		if err := p.reclaimFromPool(ctx, pool, filepath.Base(volPath)); err != nil {
+			if isContextErr(err) {
+				return err
+			}
+			if poolStopped(err) {
+				return fmt.Errorf("libvirt: storage pool %q, which holds %q, is not running; "+
+					"keeping the domain until it is so its disks can be reclaimed: %w", pool.Name, volPath, err)
+			}
+			return fmt.Errorf("libvirt: reclaiming volume at %q: %w", volPath, err)
 		}
 	}
 	return nil
 }
 
-// stoppedPool is a defined storage pool that is not running, and the directory
-// it keeps its volumes in.
-type stoppedPool struct {
-	name string
-	dir  string
-}
-
-// stoppedPools lists every defined pool that is not running. A pool's XML is
-// readable whether or not it runs, which is what makes its directory knowable
-// when its volumes are not.
-func (p *Provider) stoppedPools(ctx context.Context) ([]stoppedPool, error) {
+// poolsOwningDir returns every defined pool, running or stopped, whose target
+// directory is dir, from a single list. A pool's XML is readable whether or not
+// it runs, which is what makes its directory knowable when its volumes are not.
+//
+// Any pool that cannot be ruled out fails the call, because not knowing is not
+// proof: a pool whose XML cannot be read or parsed -- including one undefined
+// since the list was taken, since undefine-then-define is an ordinary way to
+// edit a pool and it may be back in a moment, holding the disk -- and a pool
+// that names no directory at all. That costs a retry.
+//
+// The one exception is a pool whose volumes are never host paths
+// (networkPoolTypes). It cannot hold a disk a domain names by file, and failing
+// on it would hold up every deletion on the host over a pool that cannot be
+// involved.
+func (p *Provider) poolsOwningDir(ctx context.Context, dir string) ([]golibvirt.StoragePool, error) {
+	// Flags 0: running and stopped pools in one answer, so no pool can fall
+	// between two lists by changing state.
 	pools, _, err := call2(ctx, p, func() ([]golibvirt.StoragePool, uint32, error) {
-		return p.client().ConnectListAllStoragePools(1, golibvirt.ConnectListStoragePoolsInactive)
+		return p.client().ConnectListAllStoragePools(1, 0)
 	})
 	if err != nil {
-		return nil, fmt.Errorf("listing stopped storage pools: %w", err)
+		if isContextErr(err) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("listing storage pools: %w", err)
 	}
-	var out []stoppedPool
+	var out []golibvirt.StoragePool
 	for _, pool := range pools {
 		desc, err := call(ctx, p, func() (string, error) { return p.client().StoragePoolGetXMLDesc(pool, 0) })
 		if err != nil {
-			// Not found included: a pool undefined since the list was taken may
-			// be mid-edit and back in a moment. See confirmReclaimed.
+			if isContextErr(err) {
+				return nil, err
+			}
 			return nil, fmt.Errorf("reading storage pool %q: %w", pool.Name, err)
 		}
 		var def poolDef
@@ -2128,17 +2190,14 @@ func (p *Provider) stoppedPools(ctx context.Context) ([]stoppedPool, error) {
 		}
 		if def.Target.Path == "" {
 			if networkPoolTypes[def.Type] {
-				// Its volumes are never host paths, so no disk a domain names by
-				// file can be in it. Failing on it would hold up every deletion
-				// that misses a path, over a pool that cannot be involved.
 				continue
 			}
-			// Any other pool without a directory cannot be matched against the
-			// path, and so cannot be ruled out. Not knowing is not proof.
 			return nil, fmt.Errorf("storage pool %q (type %q) defines no target path, so it cannot be ruled out",
 				pool.Name, def.Type)
 		}
-		out = append(out, stoppedPool{name: pool.Name, dir: def.Target.Path})
+		if filepath.Clean(def.Target.Path) == dir {
+			out = append(out, pool)
+		}
 	}
 	return out, nil
 }
@@ -2154,13 +2213,71 @@ var networkPoolTypes = map[string]bool{
 	"iscsi-direct": true,
 }
 
+// reclaimFromPool deletes volName from pool, or proves it is not there. nil
+// means the volume is gone from that pool; an error means it may still be
+// there. The libvirt error is wrapped, so callers can tell a stopped pool
+// (isInvalidState) and a vanished one (isNoStoragePool) from other faults; a
+// context error comes back as it is.
+//
+// The pool handle carries the UUID it was listed or looked up under, and
+// libvirt resolves volume calls by that UUID: a pool undefined since, or
+// undefined and defined again under the same name, answers "no such pool".
+//
+//	StorageVolLookupByName   what it means                                 result
+//	found                    the volume is there                           delete it (a delete answering
+//	                                                                       "no such volume" is gone too)
+//	no such volume           the pool runs and does not hold it            gone
+//	operation invalid        the pool is not running; libvirt says so      keep
+//	                         for every name, present or not
+//	no such pool             undefined, or re-defined, since the handle    keep: an edit in progress may
+//	                         was taken                                     bring it back holding the disk
+//	anything else            unknown                                       keep
+//
+// A delete that fails for any reason but "no such volume" keeps too: a pool
+// stopped or undefined between the lookup and the delete leaves the volume's
+// fate unknown, and "no such pool" is not proof the file is gone.
+//
+// Only the lookup's "operation invalid" and "no such pool" come back as an
+// *unsearchablePoolError (see poolUnsearchable): the pool could not answer, and
+// a caller sweeping someone else's pool may skip it. A failed delete never
+// does, whatever its code, because the lookup had already found the volume.
+func (p *Provider) reclaimFromPool(ctx context.Context, pool golibvirt.StoragePool, volName string) error {
+	vol, err := call(ctx, p, func() (golibvirt.StorageVol, error) {
+		return p.client().StorageVolLookupByName(pool, volName)
+	})
+	switch {
+	case err == nil:
+	case isNoStorageVol(err):
+		return nil
+	case isContextErr(err):
+		return err
+	case isInvalidState(err), isNoStoragePool(err):
+		// The pool could not be searched: it says nothing about the volume.
+		return &unsearchablePoolError{pool: pool.Name, err: fmt.Errorf(
+			"looking up volume %q in storage pool %q: %w", volName, pool.Name, err)}
+	default:
+		return fmt.Errorf("looking up volume %q in storage pool %q: %w", volName, pool.Name, err)
+	}
+	// From here the volume was found. A delete that fails -- even with the same
+	// codes a stopped or vanished pool answers a lookup with -- is not an
+	// unsearchable pool: the leftover is known to be there.
+	if err := callVoid(ctx, p, func() error { return p.client().StorageVolDelete(vol, 0) }); err != nil &&
+		!isNoStorageVol(err) {
+		if isContextErr(err) {
+			return err
+		}
+		return fmt.Errorf("deleting volume %q from storage pool %q: %w", volName, pool.Name, err)
+	}
+	return nil
+}
+
 // deleteVolume removes a volume from a named pool, propagating anything that is
 // not a benign "already gone".
 //
 // Create uses it, to roll back the volumes it just made and to replace a stale
 // cloud-init image. Teardown does not: it works from the domain's disk paths
-// and from the leftover sweep, whose rules confirmReclaimed and
-// deleteVolumeAnyPool spell out.
+// and from the leftover sweep, whose rules deleteVolumeByPath and
+// sweepLeftovers spell out.
 func (p *Provider) deleteVolume(ctx context.Context, poolName, volName string) error {
 	pool, err := p.lookupPoolNamed(ctx, poolName)
 	if err != nil {
@@ -2358,6 +2475,39 @@ func isNoMetadata(err error) bool {
 func isNoStorageVol(err error) bool {
 	var e golibvirt.Error
 	return errors.As(err, &e) && golibvirt.ErrorNumber(e.Code) == golibvirt.ErrNoStorageVol
+}
+
+// unsearchablePoolError is a pool that could not answer whether it holds a
+// volume -- it is stopped, or it was undefined or re-defined since its handle
+// was taken. It wraps the libvirt error, so isInvalidState and isNoStoragePool
+// still see the code.
+type unsearchablePoolError struct {
+	pool string
+	err  error
+}
+
+func (e *unsearchablePoolError) Error() string { return e.err.Error() }
+func (e *unsearchablePoolError) Unwrap() error { return e.err }
+
+// poolUnsearchable reports an error from reclaimFromPool's lookup that says
+// nothing about the volume, because the pool could not be asked.
+func poolUnsearchable(err error) bool {
+	var u *unsearchablePoolError
+	return errors.As(err, &u)
+}
+
+// poolStopped is poolUnsearchable because the pool is not running -- the one
+// case an operator fixes by starting it.
+func poolStopped(err error) bool {
+	return poolUnsearchable(err) && isInvalidState(err)
+}
+
+// isNoStoragePool is a pool libvirt does not know: undefined, or -- for a
+// call made on a handle taken earlier, which libvirt resolves by UUID --
+// re-defined since under the same name.
+func isNoStoragePool(err error) bool {
+	var e golibvirt.Error
+	return errors.As(err, &e) && golibvirt.ErrorNumber(e.Code) == golibvirt.ErrNoStoragePool
 }
 
 // isContextErr reports a cancelled or expired context, which teardown returns
