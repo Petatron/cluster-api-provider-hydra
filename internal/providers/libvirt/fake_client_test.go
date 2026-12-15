@@ -20,7 +20,6 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
-	"path"
 	"slices"
 	"sync"
 	"testing"
@@ -679,23 +678,6 @@ func (f *fakeLibvirt) StorageVolLookupByName(pool golibvirt.StoragePool, name st
 		return golibvirt.StorageVol{}, lvErr(golibvirt.ErrNoStorageVol)
 	}
 	return golibvirt.StorageVol{Pool: pool.Name, Name: name}, nil
-}
-
-func (f *fakeLibvirt) StorageVolLookupByPath(volPath string) (golibvirt.StorageVol, error) {
-	defer f.mu.Unlock()
-	if err := f.enter("StorageVolLookupByPath", volPath); err != nil {
-		return golibvirt.StorageVol{}, err
-	}
-	// Only running pools are searched; a volume in a stopped one is not found.
-	for _, p := range f.pools {
-		if !p.active || path.Dir(volPath) != p.dir {
-			continue
-		}
-		if _, ok := p.vols[path.Base(volPath)]; ok {
-			return golibvirt.StorageVol{Pool: p.name, Name: path.Base(volPath)}, nil
-		}
-	}
-	return golibvirt.StorageVol{}, lvErr(golibvirt.ErrNoStorageVol)
 }
 
 func (f *fakeLibvirt) StorageVolGetPath(vol golibvirt.StorageVol) (string, error) {

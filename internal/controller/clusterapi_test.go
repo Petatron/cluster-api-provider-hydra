@@ -609,12 +609,13 @@ var _ = Describe("Cluster API linkage", func() {
 		})
 
 		It("names the recorded pool when building there fails", func() {
-			// If the recorded pool has since been removed, every Create fails
-			// about a pool nobody configures any more. The error has to point at
-			// the annotation, or the way out is invisible.
+			// A recorded pool that cannot be shown to hold none of the
+			// machine's volumes -- stopped, say -- keeps the record, and if
+			// Create then fails there the error has to point at the
+			// annotation, or the way out is invisible.
 			bare()
 			hm.Annotations = map[string]string{infrav1.StoragePoolAnnotation: recordedRemovedPool}
-			provider.CreateErr = errors.New(`storage pool recordedRemovedPool does not exist`)
+			provider.CreateErr = fmt.Errorf("storage pool %q is not active", recordedRemovedPool)
 			secretName := linkSecretName
 			r := buildWithoutCluster(
 				ownerMachine(&secretName),

@@ -1105,3 +1105,82 @@ func TestDeleteByNameAsksItsPoolWhenItReturnsMidSweep(t *testing.T) {
 		})
 	}
 }
+
+// A delete that fails in someone else's pool is not a pool that could not be
+// searched: the lookup had found the leftover, so the call fails and the
+// finalizer stays -- whatever the code, including the two a stopped or
+// vanished pool answers a lookup with.
+func TestDeleteByNameKeepsWhenADeleteFailsInAnotherPool(t *testing.T) {
+	root := rootVolumeName("worker-1")
+	for name, code := range map[string]golibvirt.ErrorNumber{
+		"operation invalid": golibvirt.ErrOperationInvalid,
+		"no such pool":      golibvirt.ErrNoStoragePool,
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, f := newFakeProvider(t)
+			f.addPool(otherPool, root)
+			f.errs["StorageVolDelete:"+root] = lvErr(code)
+
+			err := p.DeleteByName(t.Context(), "worker-1", testPool)
+			if err == nil {
+				t.Fatal("DeleteByName succeeded over a leftover it found and could not delete")
+			}
+			if !f.hasVol(otherPool, root) {
+				t.Fatal("the test setup is wrong: the leftover was deleted")
+			}
+		})
+	}
+}
+
+// The same failure on the machine's own pool or through the domain keeps, as
+// before, and is not reported as a stopped pool -- the operator would be sent
+// to start a pool that is running.
+func TestAFailedDeleteIsNotReportedAsAStoppedPool(t *testing.T) {
+	root := rootVolumeName("worker-1")
+	t.Run("through the domain", func(t *testing.T) {
+		p, f := newFakeProvider(t)
+		d := seedMachine(t, f, testPool)
+		f.errs["StorageVolDelete:"+root] = lvErr(golibvirt.ErrOperationInvalid)
+		err := p.Delete(t.Context(), formatUUID(d.dom.UUID))
+		if err == nil || strings.Contains(err.Error(), "is not running") {
+			t.Fatalf("Delete = %v; want a failure that does not blame a stopped pool", err)
+		}
+	})
+	t.Run("own pool sweep", func(t *testing.T) {
+		p, f := newFakeProvider(t)
+		f.pools[testPool].vols[root] = &fakeVol{}
+		f.errs["StorageVolDelete:"+root] = lvErr(golibvirt.ErrOperationInvalid)
+		err := p.DeleteByName(t.Context(), "worker-1", testPool)
+		if err == nil || strings.Contains(err.Error(), "is not running") {
+			t.Fatalf("DeleteByName = %v; want a failure that does not blame a stopped pool", err)
+		}
+	})
+}
+
+// The machine's pool coming back stopped mid-sweep keeps the finalizer, but
+// does not stop the pools listed after it from being swept: what can be
+// reclaimed now is.
+func TestDeleteByNameSweepsOnPastItsReturnedStoppedPool(t *testing.T) {
+	p, f := newFakeProvider(t)
+	// "a-returning" sorts before "zz-other", so the own pool's keep comes
+	// first in the loop.
+	back := f.addPool("a-returning")
+	back.active = false
+	delete(f.pools, "a-returning")
+	f.addPool("zz-other", rootVolumeName("worker-1"))
+	f.hook = func(method string) {
+		if method == listPools {
+			f.mu.Lock()
+			f.pools["a-returning"] = back
+			f.mu.Unlock()
+		}
+	}
+
+	err := p.DeleteByName(t.Context(), "worker-1", "a-returning")
+	if err == nil || !strings.Contains(err.Error(), "a-returning") {
+		t.Fatalf("DeleteByName = %v; want the returned, stopped pool to keep the finalizer", err)
+	}
+	if f.hasVol("zz-other", rootVolumeName("worker-1")) {
+		t.Error("the pool listed after the returned own pool was not swept")
+	}
+}
