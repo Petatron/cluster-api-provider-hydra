@@ -337,7 +337,7 @@ func TestNewConnectsAndClosesAgainstALibvirtDaemon(t *testing.T) {
 	}
 	// PET-68: a timed-out RPC can only drop the socket its client was
 	// installed on if that socket was recorded.
-	if c := p.currentConn(); c == nil || c != p.dialer.current() {
+	if _, c := p.connection(); c == nil || c != p.dialer.current() {
 		t.Errorf("New recorded socket %v, want the one its client connected on", c)
 	}
 	if err := p.Close(); err != nil {

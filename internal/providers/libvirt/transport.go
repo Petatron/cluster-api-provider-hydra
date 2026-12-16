@@ -304,7 +304,27 @@ func (c *trackedConn) Close() error {
 	return c.Conn.Close()
 }
 
-func (c *trackedConn) markDead()    { c.dead.Store(true) }
+// Write refuses once the socket is dead. A detached socket is closed in the
+// background, and until that close lands the transport under it would still
+// send: an RPC whose caller has already given up -- and released whatever lock
+// it held, such as a managed network's -- could otherwise reach the daemon
+// after the fact (PET-68).
+func (c *trackedConn) Write(b []byte) (int, error) {
+	if c.isDead() {
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(b)
+}
+
+// markDead marks the socket dead as it is detached, and stops it writing now
+// rather than when its close lands: Write refuses from here on, and a deadline
+// in the past fails a write already in flight. Neither blocks, unlike the TLS
+// close that follows in the background.
+func (c *trackedConn) markDead() {
+	c.dead.Store(true)
+	_ = c.SetWriteDeadline(time.Now())
+}
+
 func (c *trackedConn) isDead() bool { return c.dead.Load() }
 
 // temporaryReadError mirrors go-libvirt's socket.isTemporary, the test its listen

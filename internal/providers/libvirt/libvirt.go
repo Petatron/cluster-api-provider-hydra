@@ -75,18 +75,20 @@ const defaultConnectTimeout = 10 * time.Second
 // The remaining cost is a reconnect after any timeout, which is the right trade
 // against unbounded growth.
 //
-// Only the socket the RPC's client was using is dropped: it is noted before the
-// RPC starts, and recycleConn leaves it alone if a reconnect has replaced it
-// since (PET-68).
-func call[T any](ctx context.Context, p *Provider, fn func() (T, error)) (T, error) {
+// fn is given the client to send the RPC on. call notes that client together
+// with the socket it was installed on, and on timeout drops only that socket,
+// and only if a reconnect has not replaced it since (PET-68). fn must use the
+// client it is given, never p.client(): a reconnect between the two would send
+// the RPC on a socket the timeout does not know about.
+func call[T any](ctx context.Context, p *Provider, fn func(lv client) (T, error)) (T, error) {
 	type result struct {
 		val T
 		err error
 	}
 	ch := make(chan result, 1)
-	conn := p.currentConn()
+	lv, conn := p.connection()
 	go func() {
-		val, err := fn()
+		val, err := fn(lv)
 		ch <- result{val, err}
 	}()
 
@@ -101,8 +103,8 @@ func call[T any](ctx context.Context, p *Provider, fn func() (T, error)) (T, err
 }
 
 // callVoid is call for RPCs that return only an error.
-func callVoid(ctx context.Context, p *Provider, fn func() error) error {
-	_, err := call(ctx, p, func() (struct{}, error) { return struct{}{}, fn() })
+func callVoid(ctx context.Context, p *Provider, fn func(lv client) error) error {
+	_, err := call(ctx, p, func(lv client) (struct{}, error) { return struct{}{}, fn(lv) })
 	return err
 }
 
@@ -674,12 +676,11 @@ func (p *Provider) recycle() {
 //	was nil (detached before its client was       | none: nothing to name
 //	  installed)                                  |
 //
-// One case is left: the client is replaced between currentConn and the RPC
-// fetching it, so the RPC is sent on a socket it did not note. Its timeout then
-// drops nothing, and the call stays parked until the daemon answers or that
-// socket is dropped -- by the next timeout on it, or the next reconnect. At most
-// one parked call per reconnect, against closing a healthy socket that other
-// callers are using.
+// The RPC is sent on the client noted with c (see connection), so the socket
+// dropped is the one it was sent on. The exception is a Provider whose
+// newClient is nil, which the fakes in tests use: it reconnects its one client
+// on a new socket, and an RPC noted before that would not be released here.
+// Production always builds a fresh client per reconnect.
 func (p *Provider) recycleConn(c net.Conn) {
 	if p == nil || p.dialer == nil {
 		return
@@ -687,15 +688,16 @@ func (p *Provider) recycleConn(c net.Conn) {
 	p.dialer.release(c)
 }
 
-// currentConn is the socket the installed client was connected on, for
-// recycleConn; nil when there is none.
-func (p *Provider) currentConn() net.Conn {
+// connection returns the installed client and the socket it was installed on,
+// read together, for call and call2: the RPC is sent on that client, and a
+// timeout hands that socket to recycleConn. Tolerates a nil Provider.
+func (p *Provider) connection() (client, net.Conn) {
 	if p == nil {
-		return nil
+		return nil, nil
 	}
 	p.lvMu.RLock()
 	defer p.lvMu.RUnlock()
-	return p.lvConn
+	return p.lv, p.lvConn
 }
 
 // Name implements providers.MachineProvider.
@@ -763,8 +765,8 @@ func (p *Provider) Create(ctx context.Context, spec providers.MachineSpec) (*pro
 	// The middle case is the subtle one: a defined-but-inactive domain adopted
 	// without being started would be polled forever, because nothing else in the
 	// reconcile loop ever attempts a start.
-	dom, err := call(ctx, p, func() (golibvirt.Domain, error) {
-		return p.client().DomainLookupByName(spec.Name)
+	dom, err := call(ctx, p, func(lv client) (golibvirt.Domain, error) {
+		return lv.DomainLookupByName(spec.Name)
 	})
 	switch {
 	case err == nil:
@@ -790,8 +792,8 @@ func (p *Provider) Create(ctx context.Context, spec providers.MachineSpec) (*pro
 	}
 
 	volName := rootVolumeName(spec.Name)
-	_, err = call(ctx, p, func() (golibvirt.StorageVol, error) {
-		return p.client().StorageVolCreateXML(pool, volumeXML(volName, backingPath, spec.DiskBytes), 0)
+	_, err = call(ctx, p, func(lv client) (golibvirt.StorageVol, error) {
+		return lv.StorageVolCreateXML(pool, volumeXML(volName, backingPath, spec.DiskBytes), 0)
 	})
 	if err != nil && !isAlreadyExists(err) {
 		return nil, fmt.Errorf("libvirt: creating volume %q: %w", volName, err)
@@ -858,8 +860,8 @@ func (p *Provider) Create(ctx context.Context, spec providers.MachineSpec) (*pro
 		spec.Networks = append(spec.Networks, providers.Network{Name: bridge})
 	}
 
-	dom, err = call(ctx, p, func() (golibvirt.Domain, error) {
-		return p.client().DomainDefineXML(domainXML(spec, rootPath, cidataPath))
+	dom, err = call(ctx, p, func(lv client) (golibvirt.Domain, error) {
+		return lv.DomainDefineXML(domainXML(spec, rootPath, cidataPath))
 	})
 	if unlock != nil {
 		unlock()
@@ -920,8 +922,8 @@ func (p *Provider) ensureCloudInitVolume(ctx context.Context, pool golibvirt.Sto
 		return "", err
 	}
 
-	if err := callVoid(ctx, p, func() error {
-		return p.client().StorageVolUpload(vol, bytes.NewReader(iso), 0, uint64(len(iso)), 0)
+	if err := callVoid(ctx, p, func(lv client) error {
+		return lv.StorageVolUpload(vol, bytes.NewReader(iso), 0, uint64(len(iso)), 0)
 	}); err != nil {
 		// A half-written image is worse than none: cloud-init would find a
 		// corrupt filesystem and the machine would boot unconfigured with nothing
@@ -941,8 +943,8 @@ func (p *Provider) ensureCloudInitVolume(ctx context.Context, pool golibvirt.Sto
 // a domain, so it may be truncated -- and a truncated ISO is exactly the failure
 // that boots a machine which configures nothing and looks fine.
 func (p *Provider) createCloudInitVolume(ctx context.Context, pool golibvirt.StoragePool, volName string, size int64) (golibvirt.StorageVol, error) {
-	vol, err := call(ctx, p, func() (golibvirt.StorageVol, error) {
-		return p.client().StorageVolCreateXML(pool, rawVolumeXML(volName, size), 0)
+	vol, err := call(ctx, p, func(lv client) (golibvirt.StorageVol, error) {
+		return lv.StorageVolCreateXML(pool, rawVolumeXML(volName, size), 0)
 	})
 	if err == nil {
 		return vol, nil
@@ -954,8 +956,8 @@ func (p *Provider) createCloudInitVolume(ctx context.Context, pool golibvirt.Sto
 	if err := p.deleteVolume(ctx, pool.Name, volName); err != nil {
 		return golibvirt.StorageVol{}, fmt.Errorf("libvirt: replacing a leftover cloud-init volume %q: %w", volName, err)
 	}
-	vol, err = call(ctx, p, func() (golibvirt.StorageVol, error) {
-		return p.client().StorageVolCreateXML(pool, rawVolumeXML(volName, size), 0)
+	vol, err = call(ctx, p, func(lv client) (golibvirt.StorageVol, error) {
+		return lv.StorageVolCreateXML(pool, rawVolumeXML(volName, size), 0)
 	})
 	if err != nil {
 		return golibvirt.StorageVol{}, fmt.Errorf("libvirt: recreating cloud-init volume %q: %w", volName, err)
@@ -990,7 +992,7 @@ func (p *Provider) ensureRunning(ctx context.Context, dom golibvirt.Domain) erro
 	if err := startVerified(dom.Name, p.startStepsFor(ctx, dom)); err != nil {
 		return err
 	}
-	if err := callVoid(ctx, p, func() error { return p.client().DomainSetAutostart(dom, 1) }); err != nil {
+	if err := callVoid(ctx, p, func(lv client) error { return lv.DomainSetAutostart(dom, 1) }); err != nil {
 		return fmt.Errorf("libvirt: setting autostart on domain %q: %w", dom.Name, err)
 	}
 	return nil
@@ -999,15 +1001,15 @@ func (p *Provider) ensureRunning(ctx context.Context, dom golibvirt.Domain) erro
 func (p *Provider) startStepsFor(ctx context.Context, dom golibvirt.Domain) startSteps {
 	return startSteps{
 		isActive: func() (bool, error) {
-			active, err := call(ctx, p, func() (int32, error) { return p.client().DomainIsActive(dom) })
+			active, err := call(ctx, p, func(lv client) (int32, error) { return lv.DomainIsActive(dom) })
 			return active == 1, err
 		},
 		readXML: func() (string, error) {
-			return call(ctx, p, func() (string, error) {
-				return p.client().DomainGetXMLDesc(dom, golibvirt.DomainXMLInactive)
+			return call(ctx, p, func(lv client) (string, error) {
+				return lv.DomainGetXMLDesc(dom, golibvirt.DomainXMLInactive)
 			})
 		},
-		start: func() error { return callVoid(ctx, p, func() error { return p.client().DomainCreate(dom) }) },
+		start: func() error { return callVoid(ctx, p, func(lv client) error { return lv.DomainCreate(dom) }) },
 	}
 }
 
@@ -1093,8 +1095,8 @@ func (p *Provider) lookupPoolNamed(ctx context.Context, name string) (golibvirt.
 			"%w: libvirt: no storage pool named by the HydraCluster and none configured with --libvirt-storage-pool",
 			providers.ErrTerminal)
 	}
-	pool, err := call(ctx, p, func() (golibvirt.StoragePool, error) {
-		return p.client().StoragePoolLookupByName(name)
+	pool, err := call(ctx, p, func(lv client) (golibvirt.StoragePool, error) {
+		return lv.StoragePoolLookupByName(name)
 	})
 	if err != nil {
 		if isNotFound(err) {
@@ -1134,8 +1136,8 @@ func (p *Provider) resolveBackingPath(ctx context.Context, pool golibvirt.Storag
 		return "", fmt.Errorf("%w: libvirt: no image specified and no default base image configured", providers.ErrTerminal)
 	}
 
-	vol, err := call(ctx, p, func() (golibvirt.StorageVol, error) {
-		return p.client().StorageVolLookupByName(pool, name)
+	vol, err := call(ctx, p, func(lv client) (golibvirt.StorageVol, error) {
+		return lv.StorageVolLookupByName(pool, name)
 	})
 	if err != nil {
 		if isNotFound(err) {
@@ -1143,7 +1145,7 @@ func (p *Provider) resolveBackingPath(ctx context.Context, pool golibvirt.Storag
 		}
 		return "", fmt.Errorf("libvirt: looking up image %q: %w", name, err)
 	}
-	path, err := call(ctx, p, func() (string, error) { return p.client().StorageVolGetPath(vol) })
+	path, err := call(ctx, p, func(lv client) (string, error) { return lv.StorageVolGetPath(vol) })
 	if err != nil {
 		return "", fmt.Errorf("libvirt: resolving path for image %q: %w", name, err)
 	}
@@ -1156,13 +1158,13 @@ func (p *Provider) resolveBackingPath(ctx context.Context, pool golibvirt.Storag
 // worth reporting terminally: the caller created this volume moments ago, so its
 // absence is a genuine backend fault and retrying is the right response.
 func (p *Provider) volumePath(ctx context.Context, pool golibvirt.StoragePool, volName string) (string, error) {
-	vol, err := call(ctx, p, func() (golibvirt.StorageVol, error) {
-		return p.client().StorageVolLookupByName(pool, volName)
+	vol, err := call(ctx, p, func(lv client) (golibvirt.StorageVol, error) {
+		return lv.StorageVolLookupByName(pool, volName)
 	})
 	if err != nil {
 		return "", fmt.Errorf("libvirt: looking up volume %q in pool %q: %w", volName, pool.Name, err)
 	}
-	path, err := call(ctx, p, func() (string, error) { return p.client().StorageVolGetPath(vol) })
+	path, err := call(ctx, p, func(lv client) (string, error) { return lv.StorageVolGetPath(vol) })
 	if err != nil {
 		return "", fmt.Errorf("libvirt: resolving path for volume %q: %w", volName, err)
 	}
@@ -1231,8 +1233,8 @@ func (p *Provider) attachableNetwork(ctx context.Context, spec providers.Managed
 	if err != nil {
 		return "", err
 	}
-	existing, err := call(ctx, p, func() (golibvirt.Network, error) {
-		return p.client().NetworkLookupByName(spec.Name)
+	existing, err := call(ctx, p, func(lv client) (golibvirt.Network, error) {
+		return lv.NetworkLookupByName(spec.Name)
 	})
 	if err != nil {
 		if !isNotFound(err) {
@@ -1252,8 +1254,8 @@ func (p *Provider) createNetwork(ctx context.Context, spec providers.ManagedNetw
 	if err != nil {
 		return "", err
 	}
-	created, err := call(ctx, p, func() (golibvirt.Network, error) {
-		return p.client().NetworkDefineXML(doc)
+	created, err := call(ctx, p, func(lv client) (golibvirt.Network, error) {
+		return lv.NetworkDefineXML(doc)
 	})
 	if err != nil {
 		return "", fmt.Errorf("libvirt: defining network %q: %w", spec.Name, err)
@@ -1284,31 +1286,31 @@ func (p *Provider) createNetwork(ctx context.Context, spec providers.ManagedNetw
 // unlike the address and range checks in verifyNetwork, which refuse to touch
 // what an operator configured.
 func (p *Provider) bringUp(ctx context.Context, n golibvirt.Network, name string) error {
-	active, err := call(ctx, p, func() (int32, error) { return p.client().NetworkIsActive(n) })
+	active, err := call(ctx, p, func(lv client) (int32, error) { return lv.NetworkIsActive(n) })
 	if err != nil {
 		return fmt.Errorf("libvirt: checking whether network %q is running: %w", name, err)
 	}
 	if active == 0 {
-		if err := callVoid(ctx, p, func() error { return p.client().NetworkCreate(n) }); err != nil {
+		if err := callVoid(ctx, p, func(lv client) error { return lv.NetworkCreate(n) }); err != nil {
 			// Something else can start the network between the check above and
 			// this call. libvirt then reports operation-invalid ("network is
 			// already active"), not already-exists, and the same code covers
 			// faults that are real. So ask again rather than guess from the code:
 			// running is the state this was after.
-			again, aErr := call(ctx, p, func() (int32, error) { return p.client().NetworkIsActive(n) })
+			again, aErr := call(ctx, p, func(lv client) (int32, error) { return lv.NetworkIsActive(n) })
 			if aErr != nil || again != 1 {
 				return fmt.Errorf("libvirt: starting network %q: %w", name, err)
 			}
 		}
 	}
-	if err := callVoid(ctx, p, func() error { return p.client().NetworkSetAutostart(n, 1) }); err != nil {
+	if err := callVoid(ctx, p, func(lv client) error { return lv.NetworkSetAutostart(n, 1) }); err != nil {
 		return fmt.Errorf("libvirt: setting autostart on network %q: %w", name, err)
 	}
 	return nil
 }
 
 func (p *Provider) verifyNetwork(ctx context.Context, n golibvirt.Network, spec providers.ManagedNetwork, gateway, netmask string) (string, error) {
-	desc, err := call(ctx, p, func() (string, error) { return p.client().NetworkGetXMLDesc(n, 0) })
+	desc, err := call(ctx, p, func(lv client) (string, error) { return lv.NetworkGetXMLDesc(n, 0) })
 	if err != nil {
 		return "", fmt.Errorf("libvirt: reading network %q: %w", spec.Name, err)
 	}
@@ -1355,7 +1357,7 @@ func (p *Provider) verifyNetwork(ctx context.Context, n golibvirt.Network, spec 
 // networkBridge reads back the bridge libvirt chose, which is the name machines
 // are attached by.
 func (p *Provider) networkBridge(ctx context.Context, n golibvirt.Network, name string) (string, error) {
-	desc, err := call(ctx, p, func() (string, error) { return p.client().NetworkGetXMLDesc(n, 0) })
+	desc, err := call(ctx, p, func(lv client) (string, error) { return lv.NetworkGetXMLDesc(n, 0) })
 	if err != nil {
 		return "", fmt.Errorf("libvirt: reading network %q: %w", name, err)
 	}
@@ -1398,7 +1400,7 @@ func (p *Provider) DeleteNetwork(ctx context.Context, name string, owner provide
 	}
 	defer unlock()
 
-	n, err := call(ctx, p, func() (golibvirt.Network, error) { return p.client().NetworkLookupByName(name) })
+	n, err := call(ctx, p, func(lv client) (golibvirt.Network, error) { return lv.NetworkLookupByName(name) })
 	if err != nil {
 		if isNotFound(err) {
 			return nil
@@ -1410,11 +1412,11 @@ func (p *Provider) DeleteNetwork(ctx context.Context, name string, owner provide
 	// then failed to stop has none; libvirt 12.0.0 answers with its running
 	// definition anyway, but fall back to that explicitly rather than read a
 	// failure as gone while it still runs.
-	desc, err := call(ctx, p, func() (string, error) {
-		return p.client().NetworkGetXMLDesc(n, uint32(golibvirt.NetworkXMLInactive))
+	desc, err := call(ctx, p, func(lv client) (string, error) {
+		return lv.NetworkGetXMLDesc(n, uint32(golibvirt.NetworkXMLInactive))
 	})
 	if err != nil {
-		desc, err = call(ctx, p, func() (string, error) { return p.client().NetworkGetXMLDesc(n, 0) })
+		desc, err = call(ctx, p, func(lv client) (string, error) { return lv.NetworkGetXMLDesc(n, 0) })
 	}
 	if err != nil {
 		if isNotFound(err) {
@@ -1456,14 +1458,14 @@ func (p *Provider) DeleteNetwork(ctx context.Context, name string, owner provide
 		return fmt.Errorf("%w: libvirt network %q is referenced by %s", providers.ErrNetworkInUse, name, strings.Join(users, ", "))
 	}
 
-	if err := callVoid(ctx, p, func() error { return p.client().NetworkUndefine(n) }); err != nil &&
+	if err := callVoid(ctx, p, func(lv client) error { return lv.NetworkUndefine(n) }); err != nil &&
 		!isNotFound(err) && !isInvalidState(err) {
 		// Invalid state: already undefined by an earlier attempt whose destroy
 		// then failed, so it is running and transient ("can't undefine transient
 		// network", libvirt 12.0.0). The destroy below finishes it.
 		return fmt.Errorf("libvirt: undefining network %q: %w", name, err)
 	}
-	if err := callVoid(ctx, p, func() error { return p.client().NetworkDestroy(n) }); err != nil &&
+	if err := callVoid(ctx, p, func(lv client) error { return lv.NetworkDestroy(n) }); err != nil &&
 		!isNotFound(err) && !isInvalidState(err) {
 		// Not found: already gone. Invalid state: it was not running, and once
 		// undefined an inactive network no longer exists either.
@@ -1514,7 +1516,7 @@ func (p *Provider) hostIdentity(ctx context.Context) (string, error) {
 	if host != "" {
 		return host, nil
 	}
-	host, err := call(ctx, p, func() (string, error) { return p.client().ConnectGetHostname() })
+	host, err := call(ctx, p, func(lv client) (string, error) { return lv.ConnectGetHostname() })
 	if err != nil {
 		return "", fmt.Errorf("libvirt: asking the hypervisor its hostname: %w", err)
 	}
@@ -1532,8 +1534,8 @@ func (p *Provider) hostIdentity(ctx context.Context) (string, error) {
 // bridge. Every domain, not only Hydra's: a guest an operator attached by hand
 // loses its network just the same.
 func (p *Provider) domainsReferencing(ctx context.Context, network, bridge string) ([]string, error) {
-	doms, _, err := call2(ctx, p, func() ([]golibvirt.Domain, uint32, error) {
-		return p.client().ConnectListAllDomains(1, 0)
+	doms, _, err := call2(ctx, p, func(lv client) ([]golibvirt.Domain, uint32, error) {
+		return lv.ConnectListAllDomains(1, 0)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("libvirt: listing domains: %w", err)
@@ -1541,7 +1543,7 @@ func (p *Provider) domainsReferencing(ctx context.Context, network, bridge strin
 	var users []string
 	for _, dom := range doms {
 		for _, flags := range []golibvirt.DomainXMLFlags{0, golibvirt.DomainXMLInactive} {
-			desc, err := call(ctx, p, func() (string, error) { return p.client().DomainGetXMLDesc(dom, flags) })
+			desc, err := call(ctx, p, func(lv client) (string, error) { return lv.DomainGetXMLDesc(dom, flags) })
 			if err != nil {
 				if isNotFound(err) {
 					break // undefined since the list: it references nothing now
@@ -1581,7 +1583,7 @@ func (p *Provider) EnsureInfrastructure(ctx context.Context, spec providers.Infr
 	// Defined but not running is its own failure, and a distinct one: the pool
 	// resolves, so a lookup succeeds, but every volume operation against it
 	// fails. Without this check that surfaces as a confusing per-machine error.
-	active, err := call(ctx, p, func() (int32, error) { return p.client().StoragePoolIsActive(pool) })
+	active, err := call(ctx, p, func(lv client) (int32, error) { return lv.StoragePoolIsActive(pool) })
 	if err != nil {
 		return fmt.Errorf("libvirt: checking whether storage pool %q is active: %w", pool.Name, err)
 	}
@@ -1662,8 +1664,8 @@ func (p *Provider) FindByName(ctx context.Context, name string) (*providers.Mach
 	}
 	defer cancel()
 
-	dom, err := call(ctx, p, func() (golibvirt.Domain, error) {
-		return p.client().DomainLookupByName(name)
+	dom, err := call(ctx, p, func(lv client) (golibvirt.Domain, error) {
+		return lv.DomainLookupByName(name)
 	})
 	if err != nil {
 		if isNotFound(err) {
@@ -1709,8 +1711,8 @@ func (p *Provider) ClaimOwner(ctx context.Context, id, from, to string) error {
 // The persistent definition is read, not the running one. Owners are written
 // there (see setOwner), and that is the copy that survives a restart.
 func (p *Provider) ownerOf(ctx context.Context, dom golibvirt.Domain) (string, error) {
-	doc, err := call(ctx, p, func() (string, error) {
-		return p.client().DomainGetMetadata(dom, int32(golibvirt.DomainMetadataElement),
+	doc, err := call(ctx, p, func(lv client) (string, error) {
+		return lv.DomainGetMetadata(dom, int32(golibvirt.DomainMetadataElement),
 			golibvirt.OptString{ownerNamespace}, golibvirt.DomainAffectConfig)
 	})
 	if err != nil {
@@ -1747,8 +1749,8 @@ func (p *Provider) setOwner(ctx context.Context, dom golibvirt.Domain, uid strin
 	if err != nil {
 		return fmt.Errorf("libvirt: encoding the owner of domain %q: %w", dom.Name, err)
 	}
-	if err := callVoid(ctx, p, func() error {
-		return p.client().DomainSetMetadata(dom, int32(golibvirt.DomainMetadataElement),
+	if err := callVoid(ctx, p, func(lv client) error {
+		return lv.DomainSetMetadata(dom, int32(golibvirt.DomainMetadataElement),
 			golibvirt.OptString{string(doc)}, golibvirt.OptString{ownerKey},
 			golibvirt.OptString{ownerNamespace}, golibvirt.DomainAffectConfig)
 	}); err != nil {
@@ -1792,8 +1794,8 @@ func (p *Provider) DeleteByName(ctx context.Context, name, storagePool string) e
 	}
 	defer cancel()
 
-	dom, err := call(ctx, p, func() (golibvirt.Domain, error) {
-		return p.client().DomainLookupByName(name)
+	dom, err := call(ctx, p, func(lv client) (golibvirt.Domain, error) {
+		return lv.DomainLookupByName(name)
 	})
 	if storagePool == "" {
 		storagePool = p.cfg.StoragePool
@@ -1885,8 +1887,8 @@ func (p *Provider) sweepLeftovers(ctx context.Context, name, ownPool string) err
 		}
 	}
 
-	pools, _, err := call2(ctx, p, func() ([]golibvirt.StoragePool, uint32, error) {
-		return p.client().ConnectListAllStoragePools(1, 0)
+	pools, _, err := call2(ctx, p, func(lv client) ([]golibvirt.StoragePool, uint32, error) {
+		return lv.ConnectListAllStoragePools(1, 0)
 	})
 	if err != nil {
 		if isContextErr(err) {
@@ -1948,8 +1950,8 @@ func (p *Provider) sweepLeftovers(ctx context.Context, name, ownPool string) err
 // looked up by name. nil means its volumes are gone from it, or it is not
 // defined and was let go.
 func (p *Provider) sweepOwnPool(ctx context.Context, ownPool string, vols []string) error {
-	pool, err := call(ctx, p, func() (golibvirt.StoragePool, error) {
-		return p.client().StoragePoolLookupByName(ownPool)
+	pool, err := call(ctx, p, func(lv client) (golibvirt.StoragePool, error) {
+		return lv.StoragePoolLookupByName(ownPool)
 	})
 	switch {
 	case err == nil:
@@ -1997,8 +1999,8 @@ func (p *Provider) StoragePoolHoldsNone(ctx context.Context, poolName, name stri
 	}
 	defer cancel()
 
-	pool, err := call(ctx, p, func() (golibvirt.StoragePool, error) {
-		return p.client().StoragePoolLookupByName(poolName)
+	pool, err := call(ctx, p, func(lv client) (golibvirt.StoragePool, error) {
+		return lv.StoragePoolLookupByName(poolName)
 	})
 	switch {
 	case err == nil:
@@ -2010,8 +2012,8 @@ func (p *Provider) StoragePoolHoldsNone(ctx context.Context, poolName, name stri
 		return false, fmt.Errorf("libvirt: looking up storage pool %q: %w", poolName, err)
 	}
 	for _, volName := range []string{rootVolumeName(name), cidataVolumeName(name)} {
-		_, err := call(ctx, p, func() (golibvirt.StorageVol, error) {
-			return p.client().StorageVolLookupByName(pool, volName)
+		_, err := call(ctx, p, func(lv client) (golibvirt.StorageVol, error) {
+			return lv.StorageVolLookupByName(pool, volName)
 		})
 		switch {
 		case err == nil:
@@ -2031,7 +2033,7 @@ func (p *Provider) StoragePoolHoldsNone(ctx context.Context, poolName, name stri
 func (p *Provider) deleteDomain(ctx context.Context, dom golibvirt.Domain) error {
 	// A running domain must be stopped before its disk can be removed. A stopped
 	// one reports an invalid-state error here, which is expected rather than fatal.
-	if err := callVoid(ctx, p, func() error { return p.client().DomainDestroy(dom) }); err != nil &&
+	if err := callVoid(ctx, p, func(lv client) error { return lv.DomainDestroy(dom) }); err != nil &&
 		!isNotFound(err) && !isInvalidState(err) {
 		return fmt.Errorf("libvirt: destroying domain %q: %w", dom.Name, err)
 	}
@@ -2054,7 +2056,7 @@ func (p *Provider) deleteDomain(ctx context.Context, dom golibvirt.Domain) error
 	// operator makes -- cannot have it; libvirt refuses that as an invalid
 	// operation. Any other failure stops the teardown before a volume is
 	// touched, and the retry destroys (a no-op by then) and clears again.
-	if err := callVoid(ctx, p, func() error { return p.client().DomainSetAutostart(dom, 0) }); err != nil &&
+	if err := callVoid(ctx, p, func(lv client) error { return lv.DomainSetAutostart(dom, 0) }); err != nil &&
 		!isNotFound(err) && !isInvalidState(err) {
 		return fmt.Errorf("libvirt: clearing autostart on domain %q: %w", dom.Name, err)
 	}
@@ -2095,7 +2097,7 @@ func (p *Provider) deleteDomain(ctx context.Context, dom golibvirt.Domain) error
 	}
 
 	const flags = golibvirt.DomainUndefineSnapshotsMetadata | golibvirt.DomainUndefineNvram
-	if err := callVoid(ctx, p, func() error { return p.client().DomainUndefineFlags(dom, flags) }); err != nil &&
+	if err := callVoid(ctx, p, func(lv client) error { return lv.DomainUndefineFlags(dom, flags) }); err != nil &&
 		!isNotFound(err) {
 		return fmt.Errorf("libvirt: undefining domain %q: %w", dom.Name, err)
 	}
@@ -2118,8 +2120,8 @@ type diskSource struct {
 // Returns an empty slice when the domain has no such disk, which is not an
 // error: there is simply nothing for this provider to reclaim.
 func (p *Provider) diskSourcesOf(ctx context.Context, dom golibvirt.Domain) ([]diskSource, error) {
-	desc, err := call(ctx, p, func() (string, error) {
-		return p.client().DomainGetXMLDesc(dom, 0)
+	desc, err := call(ctx, p, func(lv client) (string, error) {
+		return lv.DomainGetXMLDesc(dom, 0)
 	})
 	if err != nil {
 		if isNotFound(err) {
@@ -2222,8 +2224,8 @@ func (p *Provider) deleteVolumeByPath(ctx context.Context, volPath string) error
 func (p *Provider) poolsOwningDir(ctx context.Context, dir string) ([]golibvirt.StoragePool, error) {
 	// Flags 0: running and stopped pools in one answer, so no pool can fall
 	// between two lists by changing state.
-	pools, _, err := call2(ctx, p, func() ([]golibvirt.StoragePool, uint32, error) {
-		return p.client().ConnectListAllStoragePools(1, 0)
+	pools, _, err := call2(ctx, p, func(lv client) ([]golibvirt.StoragePool, uint32, error) {
+		return lv.ConnectListAllStoragePools(1, 0)
 	})
 	if err != nil {
 		if isContextErr(err) {
@@ -2233,7 +2235,7 @@ func (p *Provider) poolsOwningDir(ctx context.Context, dir string) ([]golibvirt.
 	}
 	var out []golibvirt.StoragePool
 	for _, pool := range pools {
-		desc, err := call(ctx, p, func() (string, error) { return p.client().StoragePoolGetXMLDesc(pool, 0) })
+		desc, err := call(ctx, p, func(lv client) (string, error) { return lv.StoragePoolGetXMLDesc(pool, 0) })
 		if err != nil {
 			if isContextErr(err) {
 				return nil, err
@@ -2298,8 +2300,8 @@ var networkPoolTypes = map[string]bool{
 // a caller sweeping someone else's pool may skip it. A failed delete never
 // does, whatever its code, because the lookup had already found the volume.
 func (p *Provider) reclaimFromPool(ctx context.Context, pool golibvirt.StoragePool, volName string) error {
-	vol, err := call(ctx, p, func() (golibvirt.StorageVol, error) {
-		return p.client().StorageVolLookupByName(pool, volName)
+	vol, err := call(ctx, p, func(lv client) (golibvirt.StorageVol, error) {
+		return lv.StorageVolLookupByName(pool, volName)
 	})
 	switch {
 	case err == nil:
@@ -2317,7 +2319,7 @@ func (p *Provider) reclaimFromPool(ctx context.Context, pool golibvirt.StoragePo
 	// From here the volume was found. A delete that fails -- even with the same
 	// codes a stopped or vanished pool answers a lookup with -- is not an
 	// unsearchable pool: the leftover is known to be there.
-	if err := callVoid(ctx, p, func() error { return p.client().StorageVolDelete(vol, 0) }); err != nil &&
+	if err := callVoid(ctx, p, func(lv client) error { return lv.StorageVolDelete(vol, 0) }); err != nil &&
 		!isNoStorageVol(err) {
 		if isContextErr(err) {
 			return err
@@ -2348,8 +2350,8 @@ func (p *Provider) deleteVolume(ctx context.Context, poolName, volName string) e
 			poolName, volName, err)
 	}
 
-	vol, err := call(ctx, p, func() (golibvirt.StorageVol, error) {
-		return p.client().StorageVolLookupByName(pool, volName)
+	vol, err := call(ctx, p, func(lv client) (golibvirt.StorageVol, error) {
+		return lv.StorageVolLookupByName(pool, volName)
 	})
 	if err != nil {
 		if isNotFound(err) {
@@ -2358,7 +2360,7 @@ func (p *Provider) deleteVolume(ctx context.Context, poolName, volName string) e
 		return fmt.Errorf("libvirt: looking up volume %q: %w", volName, err)
 	}
 
-	if err := callVoid(ctx, p, func() error { return p.client().StorageVolDelete(vol, 0) }); err != nil &&
+	if err := callVoid(ctx, p, func(lv client) error { return lv.StorageVolDelete(vol, 0) }); err != nil &&
 		!isNotFound(err) {
 		return fmt.Errorf("libvirt: deleting volume %q: %w", volName, err)
 	}
@@ -2374,8 +2376,8 @@ func (p *Provider) lookupByUUID(ctx context.Context, id string) (golibvirt.Domai
 		// forever. The controller falls back to deleting by name instead.
 		return golibvirt.Domain{}, fmt.Errorf("%w: libvirt: %v", providers.ErrInvalidID, err)
 	}
-	dom, err := call(ctx, p, func() (golibvirt.Domain, error) {
-		return p.client().DomainLookupByUUID(uuid)
+	dom, err := call(ctx, p, func(lv client) (golibvirt.Domain, error) {
+		return lv.DomainLookupByUUID(uuid)
 	})
 	if err != nil {
 		if isNotFound(err) {
@@ -2389,7 +2391,7 @@ func (p *Provider) lookupByUUID(ctx context.Context, id string) (golibvirt.Domai
 func (p *Provider) stateOf(ctx context.Context, dom golibvirt.Domain) (*providers.MachineState, error) {
 	state := &providers.MachineState{ID: formatUUID(dom.UUID), Name: dom.Name}
 
-	st, _, err := call2(ctx, p, func() (int32, int32, error) { return p.client().DomainGetState(dom, 0) })
+	st, _, err := call2(ctx, p, func(lv client) (int32, int32, error) { return lv.DomainGetState(dom, 0) })
 	if err != nil {
 		return nil, fmt.Errorf("libvirt: domain state for %q: %w", state.ID, err)
 	}
@@ -2422,8 +2424,8 @@ func (p *Provider) stateOf(ctx context.Context, dom golibvirt.Domain) (*provider
 // simply has none yet.
 func (p *Provider) addressesOf(ctx context.Context, dom golibvirt.Domain) ([]providers.Address, error) {
 	for _, source := range []uint32{addrSourceAgent, addrSourceLease} {
-		ifaces, err := call(ctx, p, func() ([]golibvirt.DomainInterface, error) {
-			return p.client().DomainInterfaceAddresses(dom, source, 0)
+		ifaces, err := call(ctx, p, func(lv client) ([]golibvirt.DomainInterface, error) {
+			return lv.DomainInterfaceAddresses(dom, source, 0)
 		})
 		if err != nil {
 			// A source being unavailable is ordinary -- no guest agent, no lease --
@@ -2475,16 +2477,16 @@ func isRoutable(addr string) bool {
 }
 
 // call2 is call for RPCs returning two values plus an error.
-func call2[A, B any](ctx context.Context, p *Provider, fn func() (A, B, error)) (A, B, error) {
+func call2[A, B any](ctx context.Context, p *Provider, fn func(lv client) (A, B, error)) (A, B, error) {
 	type result struct {
 		a   A
 		b   B
 		err error
 	}
 	ch := make(chan result, 1)
-	conn := p.currentConn()
+	lv, conn := p.connection()
 	go func() {
-		a, b, err := fn()
+		a, b, err := fn(lv)
 		ch <- result{a, b, err}
 	}()
 	select {

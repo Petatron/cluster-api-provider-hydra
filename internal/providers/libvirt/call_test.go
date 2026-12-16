@@ -36,7 +36,7 @@ func testProvider() *Provider { return &Provider{} }
 // this behaviour lives entirely in these helpers and is worth testing directly.
 
 func TestCallReturnsResultWhenFast(t *testing.T) {
-	got, err := call(context.Background(), testProvider(), func() (int, error) { return 42, nil })
+	got, err := call(context.Background(), testProvider(), func(client) (int, error) { return 42, nil })
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -47,7 +47,7 @@ func TestCallReturnsResultWhenFast(t *testing.T) {
 
 func TestCallPropagatesError(t *testing.T) {
 	sentinel := errors.New("libvirt said no")
-	if _, err := call(context.Background(), testProvider(), func() (int, error) { return 0, sentinel }); !errors.Is(err, sentinel) {
+	if _, err := call(context.Background(), testProvider(), func(client) (int, error) { return 0, sentinel }); !errors.Is(err, sentinel) {
 		t.Fatalf("call() error = %v, want %v", err, sentinel)
 	}
 }
@@ -57,7 +57,7 @@ func TestCallGivesUpWhenContextIsCancelled(t *testing.T) {
 	defer cancel()
 
 	released := make(chan struct{})
-	_, err := call(ctx, testProvider(), func() (int, error) {
+	_, err := call(ctx, testProvider(), func(client) (int, error) {
 		<-released // a hypervisor that never answers
 		return 1, nil
 	})
@@ -75,7 +75,7 @@ func TestCallVoidGivesUpWhenContextIsCancelled(t *testing.T) {
 	released := make(chan struct{})
 	defer close(released)
 
-	if err := callVoid(ctx, testProvider(), func() error { <-released; return nil }); !errors.Is(err, context.Canceled) {
+	if err := callVoid(ctx, testProvider(), func(client) error { <-released; return nil }); !errors.Is(err, context.Canceled) {
 		t.Fatalf("callVoid() error = %v, want context.Canceled", err)
 	}
 }
@@ -87,14 +87,14 @@ func TestCall2GivesUpWhenContextIsCancelled(t *testing.T) {
 	released := make(chan struct{})
 	defer close(released)
 
-	_, _, err := call2(ctx, testProvider(), func() (int32, int32, error) { <-released; return 0, 0, nil })
+	_, _, err := call2(ctx, testProvider(), func(client) (int32, int32, error) { <-released; return 0, 0, nil })
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("call2() error = %v, want context.Canceled", err)
 	}
 }
 
 func TestCall2ReturnsBothValues(t *testing.T) {
-	a, b, err := call2(context.Background(), testProvider(), func() (int32, int32, error) { return 7, 9, nil })
+	a, b, err := call2(context.Background(), testProvider(), func(client) (int32, int32, error) { return 7, 9, nil })
 	if err != nil || a != 7 || b != 9 {
 		t.Fatalf("call2() = (%d, %d, %v), want (7, 9, nil)", a, b, err)
 	}
@@ -249,7 +249,7 @@ func parkedCall(t *testing.T, p *Provider) (giveUp func()) {
 	t.Cleanup(func() { close(unpark) })
 	go func() {
 		defer close(done)
-		_, _ = call(ctx, p, func() (struct{}, error) {
+		_, _ = call(ctx, p, func(client) (struct{}, error) {
 			close(started)
 			<-unpark
 			return struct{}{}, nil
@@ -402,7 +402,7 @@ func TestCall2DoesNotDropAReplacementSocket(t *testing.T) {
 	t.Cleanup(func() { close(unpark) }) // see parkedCall
 	go func() {
 		defer close(done)
-		_, _, _ = call2(ctx, p, func() (int, int, error) {
+		_, _, _ = call2(ctx, p, func(client) (int, int, error) {
 			close(started)
 			<-unpark
 			return 0, 0, nil
@@ -438,4 +438,106 @@ func TestATimeoutWithNoRecordedSocketDropsNothing(t *testing.T) {
 	if d.current() != handshaking || readReleased(handshaking, 300*time.Millisecond) {
 		t.Fatal("a timeout with no recorded socket dropped the current one")
 	}
+}
+
+// Copilot on #63: the client the RPC is sent on and the socket its timeout
+// drops are read together. A reconnect installed after call noted them does
+// not move the RPC to the new client, where its timeout could not reach it.
+func TestTheRPCIsSentOnTheClientNotedWithItsSocket(t *testing.T) {
+	d := newTrackingDialer(stubDialer{addr: silentListener(t)}, time.Second)
+	first, err := d.Dial()
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	p, noted := newFakeProvider(t)
+	p.dialer, p.lvConn = d, d.current()
+	_, other := newFakeProvider(t)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	got := make(chan client, 1)
+	unpark := make(chan struct{})
+	t.Cleanup(func() { close(unpark) })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = call(ctx, p, func(lv client) (struct{}, error) {
+			// A reconnect lands before the RPC uses its client.
+			p.lvMu.Lock()
+			p.lv, p.lvConn = other, nil
+			p.lvMu.Unlock()
+			got <- lv
+			<-unpark
+			return struct{}{}, nil
+		})
+	}()
+	if lv := <-got; lv != client(noted) {
+		t.Fatal("the RPC was given a client other than the one noted with its socket")
+	}
+	cancel()
+	<-done
+	if !readReleased(first, 2*time.Second) {
+		t.Fatal("the timeout did not drop the socket the RPC was sent on")
+	}
+}
+
+// Copilot on #63: a socket detached by a timeout is closed in the background,
+// and must not carry a write in the meantime -- the caller has given up and
+// released its locks. Here its close never lands, so only the detach can stop
+// the write.
+func TestADetachedSocketRefusesWritesBeforeItsCloseLands(t *testing.T) {
+	inner := &stuckCloseDialer{addr: silentListener(t), release: make(chan struct{})}
+	t.Cleanup(func() { close(inner.release) })
+	d := newTrackingDialer(inner, time.Second)
+	conn, err := d.Dial()
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+
+	// A write already in flight: the silent peer never reads, so a large one
+	// blocks once the socket buffers fill.
+	inFlight := make(chan error, 1)
+	go func() {
+		_, err := conn.Write(make([]byte, 64<<20))
+		inFlight <- err
+	}()
+	time.Sleep(200 * time.Millisecond)
+
+	d.release(conn)
+
+	select {
+	case err := <-inFlight:
+		if err == nil {
+			t.Fatal("the in-flight write completed on a detached socket")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the in-flight write was not stopped when its socket was detached")
+	}
+	if _, err := conn.Write([]byte{1}); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("write after detach = %v, want net.ErrClosed", err)
+	}
+}
+
+// stuckCloseDialer hands out connections whose Close blocks until released,
+// before closing anything: a close that has not landed yet.
+type stuckCloseDialer struct {
+	addr    string
+	release chan struct{}
+}
+
+func (s *stuckCloseDialer) Dial() (net.Conn, error) {
+	c, err := net.Dial("tcp", s.addr)
+	if err != nil {
+		return nil, err
+	}
+	return stuckCloseConn{c, s.release}, nil
+}
+
+type stuckCloseConn struct {
+	net.Conn
+	release chan struct{}
+}
+
+func (c stuckCloseConn) Close() error {
+	<-c.release
+	return c.Conn.Close()
 }
