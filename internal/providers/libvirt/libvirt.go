@@ -74,12 +74,17 @@ const defaultConnectTimeout = 10 * time.Second
 //
 // The remaining cost is a reconnect after any timeout, which is the right trade
 // against unbounded growth.
+//
+// Only the socket the RPC's client was using is dropped: it is noted before the
+// RPC starts, and recycleConn leaves it alone if a reconnect has replaced it
+// since (PET-68).
 func call[T any](ctx context.Context, p *Provider, fn func() (T, error)) (T, error) {
 	type result struct {
 		val T
 		err error
 	}
 	ch := make(chan result, 1)
+	conn := p.currentConn()
 	go func() {
 		val, err := fn()
 		ch <- result{val, err}
@@ -87,7 +92,7 @@ func call[T any](ctx context.Context, p *Provider, fn func() (T, error)) (T, err
 
 	select {
 	case <-ctx.Done():
-		p.recycle()
+		p.recycleConn(conn)
 		var zero T
 		return zero, ctx.Err()
 	case r := <-ch:
@@ -247,6 +252,12 @@ type Provider struct {
 	// reconnect replaces it (PET-67, see ensureConnected).
 	lvMu sync.RWMutex
 	lv   client
+	// lvConn is the socket lv was connected on, recorded when lv is installed,
+	// so a timed-out RPC can drop the socket its client used and no other
+	// (PET-68). The dialer's current socket is not that: while a reconnect
+	// runs, it is the new attempt's, and lv is still the old client. Nil when
+	// the socket was detached before lv was installed. Guarded by lvMu.
+	lvConn net.Conn
 	// newClient builds a fresh client on the same dialer, for each reconnect.
 	// Nil keeps the one client for good, which is what the fakes in tests
 	// want: they have no disconnect watcher to race.
@@ -359,7 +370,7 @@ func New(ctx context.Context, cfg Config) (*Provider, error) {
 		}
 	}
 	return &Provider{
-		cfg: cfg, lv: lv, uri: uri, dialer: tracked,
+		cfg: cfg, lv: lv, lvConn: tracked.current(), uri: uri, dialer: tracked,
 		newClient: func() client { return golibvirt.NewWithDialer(tracked) },
 	}, nil
 }
@@ -501,8 +512,11 @@ func (p *Provider) ensureConnected(ctx context.Context) error {
 			if closedMeanwhile {
 				err = errProviderClosed
 			} else if err == nil {
+				// Attempts never overlap and this one has finished, so the
+				// dialer's socket is this attempt's -- or nil, if it was
+				// abandoned after its handshake (abandonDial's table).
 				p.lvMu.Lock()
-				p.lv = target
+				p.lv, p.lvConn = target, p.dialer.current()
 				p.lvMu.Unlock()
 			}
 			a.err = err
@@ -629,6 +643,10 @@ func closeDetached(c net.Conn) {
 // timeout, per machine, growing without bound for as long as the controller
 // runs. Dropping the connection fails those calls immediately; ensureConnected
 // redials on the next use.
+//
+// recycle drops whichever socket is current. Close uses it, and so does a
+// reconnect that finishes after Close; an RPC that timed out uses recycleConn,
+// which drops only the socket its client was using.
 func (p *Provider) recycle() {
 	// Tolerates a zero Provider so the call wrappers can be exercised without a
 	// connection, and so a timeout during construction cannot panic.
@@ -640,6 +658,44 @@ func (p *Provider) recycle() {
 	// which is the only reason this is being called. It would block forever and
 	// the parked RPC it was meant to release would stay parked.
 	p.dialer.forceClose()
+}
+
+// recycleConn drops socket c, the one a timed-out RPC's client was using, if it
+// is still the dialer's current socket; otherwise it does nothing. The close
+// runs in the background. See trackingDialer.release for the table.
+//
+//	when the RPC times out, its socket c          | action
+//	----------------------------------------------+-------------------------------
+//	is still current                              | drop it, releasing the RPC
+//	was replaced by a reconnect                   | none: the reconnect closed it,
+//	                                              |   which released the RPC
+//	was detached, and a reconnect is in flight    | none: the new socket is that
+//	                                              |   reconnect's handshake
+//	was nil (detached before its client was       | none: nothing to name
+//	  installed)                                  |
+//
+// One case is left: the client is replaced between currentConn and the RPC
+// fetching it, so the RPC is sent on a socket it did not note. Its timeout then
+// drops nothing, and the call stays parked until the daemon answers or that
+// socket is dropped -- by the next timeout on it, or the next reconnect. At most
+// one parked call per reconnect, against closing a healthy socket that other
+// callers are using.
+func (p *Provider) recycleConn(c net.Conn) {
+	if p == nil || p.dialer == nil {
+		return
+	}
+	p.dialer.release(c)
+}
+
+// currentConn is the socket the installed client was connected on, for
+// recycleConn; nil when there is none.
+func (p *Provider) currentConn() net.Conn {
+	if p == nil {
+		return nil
+	}
+	p.lvMu.RLock()
+	defer p.lvMu.RUnlock()
+	return p.lvConn
 }
 
 // Name implements providers.MachineProvider.
@@ -2426,13 +2482,14 @@ func call2[A, B any](ctx context.Context, p *Provider, fn func() (A, B, error)) 
 		err error
 	}
 	ch := make(chan result, 1)
+	conn := p.currentConn()
 	go func() {
 		a, b, err := fn()
 		ch <- result{a, b, err}
 	}()
 	select {
 	case <-ctx.Done():
-		p.recycle()
+		p.recycleConn(conn)
 		var za A
 		var zb B
 		return za, zb, ctx.Err()

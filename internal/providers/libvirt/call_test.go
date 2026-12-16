@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"testing"
 	"time"
 
@@ -233,3 +234,202 @@ func TestTrackingDialerForceCloseWithoutConnection(t *testing.T) {
 type stubDialer struct{ addr string }
 
 func (s stubDialer) Dial() (net.Conn, error) { return net.Dial("tcp", s.addr) }
+
+// parkedCall starts an RPC through call that blocks until its context ends,
+// the way an RPC parked on a daemon that stopped answering does, and returns a
+// function that ends the context and waits for call to give up.
+func parkedCall(t *testing.T, p *Provider) (giveUp func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	started := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = call(ctx, p, func() (struct{}, error) {
+			close(started)
+			<-ctx.Done()
+			return struct{}{}, nil
+		})
+	}()
+	<-started
+	return func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("call did not give up when its context ended")
+		}
+	}
+}
+
+// readReleased reports whether a read on conn returns within the wait, the way
+// an RPC parked on it is released when it is dropped.
+func readReleased(conn net.Conn, wait time.Duration) bool {
+	_ = conn.SetReadDeadline(time.Now().Add(wait))
+	_, err := conn.Read(make([]byte, 1))
+	return err != nil && !errors.Is(err, os.ErrDeadlineExceeded)
+}
+
+// A timeout drops the socket its RPC was sent on, releasing the parked call --
+// the reason call recycles at all.
+func TestATimeoutDropsTheSocketItsRPCWasSentOn(t *testing.T) {
+	d := newTrackingDialer(stubDialer{addr: silentListener(t)}, time.Second)
+	conn, err := d.Dial()
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	p := installedOn(d)
+
+	parkedCall(t, p)()
+
+	if !readReleased(conn, 2*time.Second) {
+		t.Fatal("the socket the timed-out RPC was sent on is still open")
+	}
+	if d.current() != nil {
+		t.Fatal("the dropped socket is still the dialer's current one")
+	}
+}
+
+// PET-68: the RPC's socket dropped and a reconnect registered another while it
+// was parked. Its timeout must not close the replacement, which other callers
+// are using; the socket it was sent on was already detached and closed by the
+// reconnect.
+func TestATimeoutDoesNotDropAReplacementSocket(t *testing.T) {
+	d := newTrackingDialer(stubDialer{addr: silentListener(t)}, time.Second)
+	first, err := d.Dial()
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	p := installedOn(d)
+
+	giveUp := parkedCall(t, p)
+
+	// The reconnect: the first socket is detached and closed, as
+	// ensureConnected does, and a second registered.
+	closeDetached(d.beginAttempt())
+	second, err := d.Dial()
+	if err != nil {
+		t.Fatalf("redial: %v", err)
+	}
+	if second == first {
+		t.Fatal("fixture: the redial returned the same socket")
+	}
+
+	giveUp()
+
+	if d.current() != second {
+		t.Fatal("the timeout detached the replacement socket")
+	}
+	if readReleased(second, 300*time.Millisecond) {
+		t.Fatal("the timeout closed the replacement socket")
+	}
+	if !readReleased(first, 2*time.Second) {
+		t.Fatal("fixture: the replaced socket was not closed by the reconnect")
+	}
+}
+
+// While a reconnect runs, the dialer already holds the new attempt's socket but
+// the installed client is still the old one, whose socket was detached. An RPC
+// started in that window is sent through the old client, and its timeout must
+// not drop the reconnect's socket mid-handshake: other callers are waiting on
+// it, and a close landing at the end of the handshake is the PET-67 wedge.
+func TestATimeoutDuringAReconnectDoesNotDropItsSocket(t *testing.T) {
+	d := newTrackingDialer(stubDialer{addr: silentListener(t)}, time.Second)
+	if _, err := d.Dial(); err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	p := installedOn(d)
+
+	// The reconnect has begun and dialled, but not yet installed its client.
+	closeDetached(d.beginAttempt())
+	handshaking, err := d.Dial()
+	if err != nil {
+		t.Fatalf("redial: %v", err)
+	}
+
+	parkedCall(t, p)()
+
+	if d.current() != handshaking || readReleased(handshaking, 300*time.Millisecond) {
+		t.Fatal("a timeout on the old client dropped the reconnect's socket")
+	}
+}
+
+// installedOn is a Provider whose client is connected on d's current socket,
+// as New and ensureConnected leave it.
+func installedOn(d *trackingDialer) *Provider {
+	return &Provider{dialer: d, lvConn: d.current()}
+}
+
+// The close a timeout triggers runs in the background: a TLS close can block
+// for seconds on a peer that stopped reading, and the caller has already run
+// out of time. Like TestGivingUpDoesNotWaitForTheSocketToClose, for recycle.
+func TestATimeoutDoesNotWaitForTheSocketToClose(t *testing.T) {
+	inner := &slowCloseDialer{addr: silentListener(t), release: make(chan struct{})}
+	t.Cleanup(func() { close(inner.release) })
+	d := newTrackingDialer(inner, time.Second)
+	if _, err := d.Dial(); err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	p := installedOn(d)
+
+	giveUp := parkedCall(t, p)
+	start := time.Now()
+	giveUp()
+	if waited := time.Since(start); waited > time.Second {
+		t.Fatalf("the caller waited %s for its socket's Close", waited)
+	}
+	if !d.socketLost() {
+		t.Fatal("the dropped socket was not marked dead before its close landed")
+	}
+}
+
+// call2 drops only its own socket too.
+func TestCall2DoesNotDropAReplacementSocket(t *testing.T) {
+	d := newTrackingDialer(stubDialer{addr: silentListener(t)}, time.Second)
+	if _, err := d.Dial(); err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	p := installedOn(d)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	started := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _, _ = call2(ctx, p, func() (int, int, error) {
+			close(started)
+			<-ctx.Done()
+			return 0, 0, nil
+		})
+	}()
+	<-started
+	closeDetached(d.beginAttempt())
+	second, err := d.Dial()
+	if err != nil {
+		t.Fatalf("redial: %v", err)
+	}
+	cancel()
+	<-done
+
+	if d.current() != second || readReleased(second, 300*time.Millisecond) {
+		t.Fatal("call2's timeout dropped the replacement socket")
+	}
+}
+
+// A client whose socket was detached before it was installed -- an attempt
+// abandoned just after its handshake -- has no socket to name. A timeout on it
+// drops nothing, even when the next reconnect's socket is current by then.
+func TestATimeoutWithNoRecordedSocketDropsNothing(t *testing.T) {
+	d := newTrackingDialer(stubDialer{addr: silentListener(t)}, time.Second)
+	p := installedOn(d) // nothing current: lvConn is nil
+	handshaking, err := d.Dial()
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+
+	parkedCall(t, p)()
+
+	if d.current() != handshaking || readReleased(handshaking, 300*time.Millisecond) {
+		t.Fatal("a timeout with no recorded socket dropped the current one")
+	}
+}
