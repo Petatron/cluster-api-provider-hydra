@@ -235,19 +235,23 @@ type stubDialer struct{ addr string }
 
 func (s stubDialer) Dial() (net.Conn, error) { return net.Dial("tcp", s.addr) }
 
-// parkedCall starts an RPC through call that blocks until its context ends,
-// the way an RPC parked on a daemon that stopped answering does, and returns a
-// function that ends the context and waits for call to give up.
+// parkedCall starts an RPC through call that stays parked, the way one does on
+// a daemon that stopped answering, and returns a function that ends the
+// context and waits for call to give up. The RPC is unparked only after call
+// has returned: unparked on the context, it could answer first, and call would
+// return its result without recycling.
 func parkedCall(t *testing.T, p *Provider) (giveUp func()) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	started := make(chan struct{})
 	done := make(chan struct{})
+	unpark := make(chan struct{})
+	t.Cleanup(func() { close(unpark) })
 	go func() {
 		defer close(done)
 		_, _ = call(ctx, p, func() (struct{}, error) {
 			close(started)
-			<-ctx.Done()
+			<-unpark
 			return struct{}{}, nil
 		})
 	}()
@@ -394,11 +398,13 @@ func TestCall2DoesNotDropAReplacementSocket(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	started := make(chan struct{})
 	done := make(chan struct{})
+	unpark := make(chan struct{})
+	t.Cleanup(func() { close(unpark) }) // see parkedCall
 	go func() {
 		defer close(done)
 		_, _, _ = call2(ctx, p, func() (int, int, error) {
 			close(started)
-			<-ctx.Done()
+			<-unpark
 			return 0, 0, nil
 		})
 	}()
