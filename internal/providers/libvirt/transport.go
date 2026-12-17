@@ -222,19 +222,64 @@ func (d *trackingDialer) Dial() (net.Conn, error) {
 // defaultDialTimeout bounds a dial when no timeout was configured.
 const defaultDialTimeout = 30 * time.Second
 
-// forceClose drops the current connection without negotiating.
+// current returns the socket the dialer currently holds, or nil when it holds
+// none. While a reconnect runs, that is the new attempt's socket, not the one
+// the installed client is using: the Provider records which socket belongs to
+// its client when it installs one (Provider.lvConn). Tolerates a nil dialer.
+func (d *trackingDialer) current() net.Conn {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.conn
+}
+
+// release drops socket c without negotiating, if it is still the current one,
+// and closes it in the background.
 //
-// Safe to call when nothing is connected, and safe to call concurrently: the
-// worst case is closing an already-closed connection, which returns an error
-// that is deliberately ignored.
+//	c                                  | action
+//	-----------------------------------+------------------------------------------
+//	nil                                | none: there is no socket to name
+//	still the current socket           | detach and close it
+//	detached or replaced since         | none: whoever detached it closes it, and
+//	                                   |   the socket now current belongs to others
+//
+// The replaced case is why c is passed at all (PET-68). An RPC parked on a
+// socket that dropped and was replaced by a reconnect was already released when
+// its socket was detached (beginAttempt's caller closes it); closing the
+// replacement instead would fail every other caller's RPCs on a healthy
+// connection, and a close landing at the end of go-libvirt's ConnectToURI is
+// the wedge PET-67 guards against.
+//
+// The close runs in the background (closeDetached) for the same reason as every
+// other abandonment: a TLS close sends a close-notify alert and can block for up
+// to five seconds on a peer that has stopped reading, and the caller here has
+// already run out of time. The socket is marked dead when it is detached, not
+// when the close lands, so socketLost sees it at once.
+//
+// Safe to call when nothing is connected, and concurrently.
+func (d *trackingDialer) release(c net.Conn) {
+	d.mu.Lock()
+	var gone net.Conn
+	// A nil c needs no case of its own: it equals d.conn only when no socket
+	// is current, and then there is nothing to detach.
+	if d.conn == c {
+		gone = d.detachLocked()
+	}
+	d.mu.Unlock()
+	closeDetached(gone)
+}
+
+// forceClose drops whichever socket is current without negotiating, closing it
+// in the background as release does.
+//
+// Safe to call when nothing is connected, and safe to call concurrently.
 func (d *trackingDialer) forceClose() {
 	d.mu.Lock()
 	c := d.detachLocked()
 	d.mu.Unlock()
-
-	if c != nil {
-		_ = c.Close()
-	}
+	closeDetached(c)
 }
 
 // trackedConn is the socket handed to go-libvirt, recording when it dies the way
@@ -259,7 +304,27 @@ func (c *trackedConn) Close() error {
 	return c.Conn.Close()
 }
 
-func (c *trackedConn) markDead()    { c.dead.Store(true) }
+// Write refuses once the socket is dead. A detached socket is closed in the
+// background, and until that close lands the transport under it would still
+// send: an RPC whose caller has already given up -- and released whatever lock
+// it held, such as a managed network's -- could otherwise reach the daemon
+// after the fact (PET-68).
+func (c *trackedConn) Write(b []byte) (int, error) {
+	if c.isDead() {
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(b)
+}
+
+// markDead marks the socket dead as it is detached, and stops it writing now
+// rather than when its close lands: Write refuses from here on, and a deadline
+// in the past fails a write already in flight. Neither blocks, unlike the TLS
+// close that follows in the background.
+func (c *trackedConn) markDead() {
+	c.dead.Store(true)
+	_ = c.SetWriteDeadline(time.Now())
+}
+
 func (c *trackedConn) isDead() bool { return c.dead.Load() }
 
 // temporaryReadError mirrors go-libvirt's socket.isTemporary, the test its listen

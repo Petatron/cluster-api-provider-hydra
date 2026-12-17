@@ -90,7 +90,7 @@ func (p *Provider) runningDomain(ctx context.Context, id string) (golibvirt.Doma
 	if err != nil {
 		return golibvirt.Domain{}, err
 	}
-	active, err := call(ctx, p, func() (int32, error) { return p.client().DomainIsActive(dom) })
+	active, err := call(ctx, p, func(lv client) (int32, error) { return lv.DomainIsActive(dom) })
 	if err != nil {
 		if isNotFound(err) {
 			return golibvirt.Domain{}, providers.ErrNotFound
@@ -141,8 +141,8 @@ func (p *Provider) agentCommand(ctx context.Context, dom golibvirt.Domain, execu
 	if err != nil {
 		return err
 	}
-	res, err := call(ctx, p, func() (golibvirt.OptString, error) {
-		return p.client().QEMUDomainAgentCommand(dom, string(cmd), guestAgentTimeout, 0)
+	res, err := call(ctx, p, func(lv client) (golibvirt.OptString, error) {
+		return lv.QEMUDomainAgentCommand(dom, string(cmd), guestAgentTimeout, 0)
 	})
 	if err != nil {
 		if isAgentRefusal(err) {

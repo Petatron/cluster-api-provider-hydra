@@ -232,6 +232,20 @@ func TestARecycledSocketDoesNotWedge(t *testing.T) {
 	w.assertRecovers()
 }
 
+// A timeout on a reconnected client drops that client's socket: ensureConnected
+// records which socket it installed the client on, so recycleConn can name it
+// (PET-68). Without that record the timeout would drop nothing, and the RPC
+// would stay parked on a daemon that stopped answering.
+func TestATimeoutDropsTheReconnectedSocket(t *testing.T) {
+	w := newWedgeFixture(t)
+	w.established()
+	reader := w.currentReader()
+
+	parkedCall(t, w.p)()
+	w.waitForReader(reader)
+	w.assertRecovers()
+}
+
 // An attempt abandoned in the moment after its handshake succeeded, while
 // p.dial still names it (abandonDial's table): its socket is detached and
 // closed, in the background, by whoever abandoned it. The next call must not

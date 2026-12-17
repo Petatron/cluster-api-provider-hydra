@@ -335,6 +335,11 @@ func TestNewConnectsAndClosesAgainstALibvirtDaemon(t *testing.T) {
 	if p.cfg.RPCTimeout != defaultRPCTimeout {
 		t.Errorf("RPCTimeout = %s, want the %s default", p.cfg.RPCTimeout, defaultRPCTimeout)
 	}
+	// PET-68: a timed-out RPC can only drop the socket its client was
+	// installed on if that socket was recorded.
+	if _, c := p.connection(); c == nil || c != p.dialer.current() {
+		t.Errorf("New recorded socket %v, want the one its client connected on", c)
+	}
 	if err := p.Close(); err != nil {
 		t.Errorf("Close: %v", err)
 	}
